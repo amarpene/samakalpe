@@ -1,0 +1,1191 @@
+<?php
+
+namespace App\Controller;
+
+use App\Entity\User;
+use App\Service\EmailNotificationService;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\ParameterType;
+use Doctrine\ORM\EntityManagerInterface;
+use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
+use Symfony\Component\PasswordHasher\Hasher\UserPasswordHasherInterface;
+use Symfony\Component\Routing\Attribute\Route;
+use Symfony\Component\Security\Csrf\CsrfTokenManagerInterface;
+use Symfony\Component\Uid\Uuid;
+
+#[Route('/api/v1')]
+final class ApiController extends AbstractController
+{
+    private const SUPPORTED_CURRENCIES = [
+        'AUD', 'BRL', 'CAD', 'CHF', 'CNY', 'CZK', 'DKK', 'EUR', 'GBP', 'HKD',
+        'HUF', 'IDR', 'ILS', 'INR', 'ISK', 'JPY', 'KRW', 'MXN', 'MYR', 'NOK', 'NZD',
+        'PHP', 'PLN', 'RON', 'SEK', 'SGD', 'THB', 'TRY', 'USD', 'ZAR',
+    ];
+
+    public function __construct(
+        private readonly Connection $connection,
+        private readonly EntityManagerInterface $entityManager,
+        private readonly EmailNotificationService $emailNotifications,
+    ) {
+    }
+
+    #[Route('/health', name: 'api_health', methods: ['GET'])]
+    public function health(): JsonResponse
+    {
+        return $this->json(['status' => 'ok', 'app' => 'Finora API']);
+    }
+
+    #[Route('/auth/csrf', name: 'api_csrf', methods: ['GET'])]
+    public function csrf(CsrfTokenManagerInterface $csrfTokenManager): JsonResponse
+    {
+        return $this->json(['token' => $csrfTokenManager->getToken('api')->getValue()]);
+    }
+
+    #[Route('/auth/register', name: 'api_register', methods: ['POST'])]
+    public function register(Request $request, UserPasswordHasherInterface $passwordHasher): JsonResponse
+    {
+        $data = $request->toArray();
+        $email = filter_var(trim((string) ($data['email'] ?? '')), FILTER_VALIDATE_EMAIL);
+        $firstName = trim((string) ($data['firstName'] ?? ''));
+        $lastName = trim((string) ($data['lastName'] ?? ''));
+        $password = (string) ($data['password'] ?? '');
+
+        if (!$email || $firstName === '' || $lastName === '' || mb_strlen($password) < 12) {
+            return $this->json([
+                'error' => 'Vérifiez les champs. Le mot de passe doit contenir au moins 12 caractères.',
+            ], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $user = new User($email, $firstName, $lastName);
+        $user->setPassword($passwordHasher->hashPassword($user, $password));
+
+        $this->connection->beginTransaction();
+        try {
+            $this->entityManager->persist($user);
+            $this->entityManager->flush();
+            $this->createStarterCategories($user->getId());
+            $this->connection->commit();
+        } catch (UniqueConstraintViolationException) {
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
+
+            return $this->json(['error' => 'Cette adresse est déjà associée à un compte. Connectez-vous avec vos identifiants.'], JsonResponse::HTTP_CONFLICT);
+        } catch (\Throwable $exception) {
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
+            throw $exception;
+        }
+
+        $this->emailNotifications->notify(
+            $user->getId(),
+            'account:created:'.$user->getId(),
+            'Bienvenue sur samakalpè',
+            'Votre compte est créé. Vous pouvez maintenant vous connecter et commencer à suivre vos finances.',
+        );
+
+        return $this->json(['message' => 'Votre compte Finora est créé. Vous pouvez vous connecter.'], JsonResponse::HTTP_CREATED);
+    }
+
+    #[Route('/auth/login', name: 'api_login', methods: ['POST'])]
+    public function login(): JsonResponse
+    {
+        return $this->json(['error' => 'Connexion invalide.'], JsonResponse::HTTP_UNAUTHORIZED);
+    }
+
+    #[Route('/auth/logout', name: 'api_logout', methods: ['POST'])]
+    public function logout(Request $request, TokenStorageInterface $tokenStorage): JsonResponse
+    {
+        $tokenStorage->setToken(null);
+        $request->getSession()->invalidate();
+
+        return $this->json(['message' => 'Déconnexion réussie.']);
+    }
+
+    #[Route('/auth/me', name: 'api_me', methods: ['GET'])]
+    public function me(): JsonResponse
+    {
+        /** @var User $user */
+        $user = $this->getUser();
+
+        return $this->json([
+            'id' => $user->getId(),
+            'email' => $user->getEmail(),
+            'firstName' => $user->getFirstName(),
+            'lastName' => $user->getLastName(),
+            'currency' => $user->getCurrency(),
+            'locale' => $user->getLocale(),
+        ]);
+    }
+
+    #[Route('/auth/preferences', name: 'api_preferences_update', methods: ['PATCH'])]
+    public function updatePreferences(Request $request): JsonResponse
+    {
+        /** @var User $user */
+        $user = $this->getUser();
+        $data = $request->toArray();
+        $currency = strtoupper((string) ($data['currency'] ?? ''));
+        $locale = (string) ($data['locale'] ?? '');
+
+        if (!in_array($currency, self::SUPPORTED_CURRENCIES, true)
+            || !in_array($locale, ['fr', 'en', 'es'], true)) {
+            return $this->json(['error' => 'La devise ou la langue sélectionnée n’est pas prise en charge.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $this->connection->update('users', ['currency' => $currency, 'locale' => $locale], ['id' => $user->getId()]);
+        $user->setCurrency($currency);
+        $user->setLocale($locale);
+
+        return $this->json([
+            'id' => $user->getId(),
+            'email' => $user->getEmail(),
+            'firstName' => $user->getFirstName(),
+            'lastName' => $user->getLastName(),
+            'currency' => $user->getCurrency(),
+            'locale' => $user->getLocale(),
+        ]);
+    }
+
+    #[Route('/auth/me', name: 'api_profile_update', methods: ['PATCH'])]
+    public function updateProfile(Request $request): JsonResponse
+    {
+        /** @var User $user */
+        $user = $this->getUser();
+        $data = $request->toArray();
+        $firstName = trim((string) ($data['firstName'] ?? ''));
+        $lastName = trim((string) ($data['lastName'] ?? ''));
+        $email = filter_var(trim((string) ($data['email'] ?? '')), FILTER_VALIDATE_EMAIL);
+
+        if ($firstName === '' || mb_strlen($firstName) > 80 || $lastName === '' || mb_strlen($lastName) > 80 || !$email) {
+            return $this->json(['error' => 'Vérifiez votre prénom, votre nom et votre adresse e-mail.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        try {
+            $this->connection->update('users', [
+                'first_name' => $firstName,
+                'last_name' => $lastName,
+                'email' => mb_strtolower($email),
+            ], ['id' => $user->getId()]);
+        } catch (UniqueConstraintViolationException) {
+            return $this->json(['error' => 'Cette adresse e-mail est déjà utilisée par un autre compte.'], JsonResponse::HTTP_CONFLICT);
+        }
+
+        $user->setFirstName($firstName);
+        $user->setLastName($lastName);
+        $user->setEmail($email);
+
+        return $this->json([
+            'id' => $user->getId(),
+            'email' => $user->getEmail(),
+            'firstName' => $user->getFirstName(),
+            'lastName' => $user->getLastName(),
+            'currency' => $user->getCurrency(),
+            'locale' => $user->getLocale(),
+        ]);
+    }
+
+    #[Route('/accounts', name: 'api_accounts_list', methods: ['GET'])]
+    public function accounts(): JsonResponse
+    {
+        $userId = $this->userId();
+        $accounts = $this->connection->fetchAllAssociative(
+            'SELECT a.id, a.name, a.type, a.bank_name AS "bankName", a.currency, a.color,
+                    a.initial_balance_minor AS "initialBalanceMinor", a.created_at AS "createdAt",
+                    a.initial_balance_minor + COALESCE(t.balance_change, 0) AS "balanceMinor"
+             FROM accounts a
+             LEFT JOIN (
+                SELECT movements.account_id, SUM(movements.balance_change) AS balance_change
+                FROM (
+                    SELECT account_id, SUM(CASE WHEN type = \'INCOME\' THEN amount_minor WHEN type IN (\'EXPENSE\', \'TRANSFER\') THEN -amount_minor ELSE 0 END) AS balance_change
+                    FROM financial_transactions WHERE user_id = :user AND deleted_at IS NULL GROUP BY account_id
+                    UNION ALL
+                    SELECT transfer_account_id AS account_id, SUM(amount_minor) AS balance_change
+                    FROM financial_transactions WHERE user_id = :user AND type = \'TRANSFER\' AND deleted_at IS NULL GROUP BY transfer_account_id
+                    UNION ALL
+                    SELECT c.account_id, -SUM(c.amount_minor) AS balance_change
+                    FROM savings_goal_contributions c
+                    JOIN savings_goals g ON g.id = c.savings_goal_id
+                    WHERE g.user_id = :user AND c.account_id IS NOT NULL
+                    GROUP BY c.account_id
+                ) movements
+                GROUP BY movements.account_id
+             ) t ON t.account_id = a.id
+             WHERE a.user_id = :user AND a.archived_at IS NULL
+             ORDER BY a.created_at',
+            ['user' => $userId],
+        );
+
+        return $this->json($accounts);
+    }
+
+    #[Route('/accounts', name: 'api_accounts_create', methods: ['POST'])]
+    public function createAccount(Request $request): JsonResponse
+    {
+        $data = $request->toArray();
+        $name = trim((string) ($data['name'] ?? ''));
+        $type = strtoupper((string) ($data['type'] ?? 'CURRENT'));
+        $initialBalance = filter_var($data['initialBalanceMinor'] ?? 0, FILTER_VALIDATE_INT);
+        $currency = strtoupper((string) ($data['currency'] ?? 'EUR'));
+        $allowedTypes = ['CURRENT', 'SAVINGS', 'CASH', 'INVESTMENT'];
+
+        if ($name === '' || !in_array($type, $allowedTypes, true) || $initialBalance === false
+            || !in_array($currency, self::SUPPORTED_CURRENCIES, true)) {
+            return $this->json(['error' => 'Les informations du compte sont invalides.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $id = Uuid::v7()->toRfc4122();
+        $this->connection->insert('accounts', [
+            'id' => $id,
+            'user_id' => $this->userId(),
+            'name' => mb_substr($name, 0, 100),
+            'type' => $type,
+            'bank_name' => trim((string) ($data['bankName'] ?? '')) ?: null,
+            'initial_balance_minor' => $initialBalance,
+            'currency' => $currency,
+            'color' => preg_match('/^#[0-9a-fA-F]{6}$/', (string) ($data['color'] ?? '')) ? $data['color'] : '#2479E8',
+        ]);
+
+        return $this->json(['id' => $id], JsonResponse::HTTP_CREATED);
+    }
+
+    #[Route('/accounts/{id}', name: 'api_accounts_update', methods: ['PATCH'])]
+    public function updateAccount(string $id, Request $request): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Compte introuvable.'], 404);
+        }
+
+        $data = $request->toArray();
+        $name = trim((string) ($data['name'] ?? ''));
+        $type = strtoupper((string) ($data['type'] ?? ''));
+        $initialBalance = filter_var($data['initialBalanceMinor'] ?? 0, FILTER_VALIDATE_INT);
+        if ($name === '' || !in_array($type, ['CURRENT', 'SAVINGS', 'CASH', 'INVESTMENT'], true) || $initialBalance === false) {
+            return $this->json(['error' => 'Le nom ou le type du compte est invalide.'], 422);
+        }
+
+        $updated = $this->connection->update('accounts', [
+            'name' => mb_substr($name, 0, 100),
+            'type' => $type,
+            'bank_name' => trim((string) ($data['bankName'] ?? '')) ?: null,
+            'initial_balance_minor' => $initialBalance,
+            'color' => preg_match('/^#[0-9a-fA-F]{6}$/', (string) ($data['color'] ?? '')) ? $data['color'] : '#2479E8',
+        ], ['id' => $id, 'user_id' => $this->userId(), 'archived_at' => null]);
+
+        return $updated ? $this->json(['message' => 'Compte mis à jour.']) : $this->json(['error' => 'Compte introuvable.'], 404);
+    }
+
+    #[Route('/accounts/{id}', name: 'api_accounts_delete', methods: ['DELETE'])]
+    public function deleteAccount(string $id): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Compte introuvable.'], 404);
+        }
+
+        $userId = $this->userId();
+        $this->connection->beginTransaction();
+        try {
+            if (!$this->connection->fetchOne('SELECT 1 FROM accounts WHERE id = :id AND user_id = :user', ['id' => $id, 'user' => $userId])) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Compte introuvable.'], 404);
+            }
+
+            $goals = $this->connection->fetchAllAssociative(
+                'SELECT id, saved_amount_minor FROM savings_goals WHERE user_id = :user ORDER BY id FOR UPDATE',
+                ['user' => $userId],
+            );
+            $account = $this->connection->fetchAssociative(
+                'SELECT id FROM accounts WHERE id = :id AND user_id = :user FOR UPDATE',
+                ['id' => $id, 'user' => $userId],
+            );
+            if ($account === false) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Compte introuvable.'], 404);
+            }
+
+            $savedByGoal = [];
+            foreach ($goals as $goal) {
+                $savedByGoal[$goal['id']] = (int) $goal['saved_amount_minor'];
+            }
+            $contributionDeltas = $this->connection->fetchAllAssociative(
+                'SELECT c.savings_goal_id AS "goalId", SUM(c.amount_minor) AS "deltaMinor"
+                 FROM savings_goal_contributions c
+                 INNER JOIN savings_goals g ON g.id = c.savings_goal_id
+                 WHERE c.account_id = :account AND g.user_id = :user
+                 GROUP BY c.savings_goal_id',
+                ['account' => $id, 'user' => $userId],
+            );
+            $goalBalancesAfterDelete = [];
+            foreach ($contributionDeltas as $delta) {
+                $goalId = $delta['goalId'];
+                $newSavedAmount = ($savedByGoal[$goalId] ?? 0) - (int) $delta['deltaMinor'];
+                if ($newSavedAmount < 0) {
+                    $this->connection->rollBack();
+
+                    return $this->json([
+                        'error' => 'La suppression est bloquée : elle ferait passer un objectif d’épargne sous zéro. Corrigez d’abord ses mouvements.',
+                    ], 409);
+                }
+                $goalBalancesAfterDelete[$goalId] = $newSavedAmount;
+            }
+
+            foreach ($goalBalancesAfterDelete as $goalId => $savedAmount) {
+                $this->connection->update('savings_goals', ['saved_amount_minor' => $savedAmount], ['id' => $goalId, 'user_id' => $userId]);
+            }
+
+            $this->connection->executeStatement(
+                'DELETE FROM financial_transactions
+                 WHERE user_id = :user AND (account_id = :account OR transfer_account_id = :account)',
+                ['user' => $userId, 'account' => $id],
+            );
+            $this->connection->delete('budgets', ['user_id' => $userId, 'account_id' => $id]);
+            $this->connection->executeStatement(
+                'DELETE FROM savings_goal_contributions c
+                 USING savings_goals g
+                 WHERE c.savings_goal_id = g.id AND g.user_id = :user AND c.account_id = :account',
+                ['user' => $userId, 'account' => $id],
+            );
+            $this->connection->delete('accounts', ['id' => $id, 'user_id' => $userId]);
+            $this->connection->commit();
+        } catch (\Throwable $exception) {
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
+            throw $exception;
+        }
+
+        return $this->json(['message' => 'Compte et données associées supprimés définitivement.']);
+    }
+
+    #[Route('/transactions', name: 'api_transactions_list', methods: ['GET'])]
+    public function transactions(Request $request): JsonResponse
+    {
+        $conditions = ['t.user_id = :user', 't.deleted_at IS NULL'];
+        $parameters = ['user' => $this->userId()];
+        foreach (['type' => 't.type', 'categoryId' => 't.category_id'] as $key => $column) {
+            $value = $request->query->get($key);
+            if ($value !== null && $value !== '') {
+                $conditions[] = $column.' = :'.$key;
+                $parameters[$key] = $value;
+            }
+        }
+        $accountId = (string) $request->query->get('accountId', '');
+        if ($accountId !== '') {
+            if (!Uuid::isValid($accountId)) {
+                return $this->json(['error' => 'Le compte sélectionné est invalide.'], 422);
+            }
+            $conditions[] = '(t.account_id = :accountId OR t.transfer_account_id = :accountId)';
+            $parameters['accountId'] = $accountId;
+        }
+        $search = trim((string) $request->query->get('search', ''));
+        if ($search !== '') {
+            $conditions[] = 't.label ILIKE :search';
+            $parameters['search'] = '%'.str_replace(['%', '_'], ['\\%', '\\_'], $search).'%';
+        }
+        $limit = max(1, min(1000, $request->query->getInt('limit', 200)));
+
+        $transactions = $this->connection->fetchAllAssociative(
+            'SELECT t.id, t.label, t.type, t.amount_minor AS "amountMinor", t.currency,
+                    t.transaction_date AS "transactionDate",
+                    a.name AS "accountName", transfer_account.name AS "transferAccountName", c.name AS "categoryName",
+                    t.account_id AS "accountId", t.transfer_account_id AS "transferAccountId",
+                    t.category_id AS "categoryId", t.description, t.payment_method AS "paymentMethod",
+                    COALESCE((SELECT json_agg(tt.theme_id::text) FROM transaction_themes tt WHERE tt.transaction_id = t.id), \'[]\'::json)::text AS "themeIds"
+             FROM financial_transactions t
+             INNER JOIN accounts a ON a.id = t.account_id AND a.user_id = t.user_id
+             LEFT JOIN accounts transfer_account ON transfer_account.id = t.transfer_account_id AND transfer_account.user_id = t.user_id
+             LEFT JOIN categories c ON c.id = t.category_id
+             WHERE '.implode(' AND ', $conditions).'
+             ORDER BY t.transaction_date DESC, t.created_at DESC LIMIT '.$limit,
+            $parameters,
+        );
+
+        foreach ($transactions as &$transaction) {
+            $transaction['themeIds'] = json_decode($transaction['themeIds'], true, flags: JSON_THROW_ON_ERROR);
+        }
+        unset($transaction);
+
+        return $this->json($transactions);
+    }
+
+    #[Route('/transactions', name: 'api_transactions_create', methods: ['POST'])]
+    #[Route('/transfers', name: 'api_transfers_create', methods: ['POST'])]
+    public function createTransaction(Request $request): JsonResponse
+    {
+        $data = $request->toArray();
+        $userId = $this->userId();
+        $label = trim((string) ($data['label'] ?? ''));
+        $isTransfer = $request->getPathInfo() === '/api/v1/transfers';
+        $type = $isTransfer ? 'TRANSFER' : strtoupper((string) ($data['type'] ?? ''));
+        $amount = filter_var($data['amountMinor'] ?? null, FILTER_VALIDATE_INT);
+        $accountId = (string) ($data['accountId'] ?? '');
+        $transferAccountId = (string) ($data['transferAccountId'] ?? '');
+        $date = (string) ($data['transactionDate'] ?? '');
+        $categoryId = !empty($data['categoryId']) ? (string) $data['categoryId'] : null;
+        $themeIds = $data['themeIds'] ?? [];
+
+        if ($label === '' || !in_array($type, ['INCOME', 'EXPENSE', 'TRANSFER'], true) || $amount === false || $amount < 1
+            || !Uuid::isValid($accountId) || !$this->isValidDate($date)
+            || ($isTransfer && (!Uuid::isValid($transferAccountId) || $transferAccountId === $accountId))
+            || !is_array($themeIds) || count($themeIds) > 5 || count(array_unique($themeIds)) !== count($themeIds)) {
+            return $this->json(['error' => 'Vérifiez le libellé, le montant, le compte et la date.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        if (!$this->connection->fetchOne('SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL', [
+            'id' => $accountId,
+            'user' => $userId,
+        ])) {
+            return $this->json(['error' => 'Le compte sélectionné est introuvable.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        if ($isTransfer && !$this->connection->fetchOne('SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL', [
+            'id' => $transferAccountId,
+            'user' => $userId,
+        ])) {
+            return $this->json(['error' => 'Le compte destinataire est introuvable.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        if ($categoryId !== null && (!Uuid::isValid($categoryId) || !$this->connection->fetchOne(
+            'SELECT 1 FROM categories WHERE id = :id AND is_active = TRUE AND (user_id = :user OR user_id IS NULL) AND type IN (:type, \'BOTH\')',
+            ['id' => $categoryId, 'user' => $userId, 'type' => $type],
+        ))) {
+            return $this->json(['error' => 'La catégorie sélectionnée est invalide.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        foreach ($themeIds as $themeId) {
+            if (!is_string($themeId) || !Uuid::isValid($themeId) || !$this->connection->fetchOne(
+                'SELECT 1 FROM themes WHERE id = :id AND user_id = :user AND is_active = TRUE',
+                ['id' => $themeId, 'user' => $userId],
+            )) {
+                return $this->json(['error' => 'Un thème sélectionné est invalide.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+            }
+        }
+
+        $id = Uuid::v7()->toRfc4122();
+        $this->connection->beginTransaction();
+        try {
+            $this->connection->insert('financial_transactions', [
+                'id' => $id,
+                'user_id' => $userId,
+                'account_id' => $accountId,
+                'transfer_account_id' => $isTransfer ? $transferAccountId : null,
+                'category_id' => $categoryId,
+                'type' => $type,
+                'label' => mb_substr($label, 0, 180),
+                'amount_minor' => $amount,
+                'currency' => 'EUR',
+                'transaction_date' => $date,
+                'description' => trim((string) ($data['description'] ?? '')) ?: null,
+                'payment_method' => strtoupper((string) ($data['paymentMethod'] ?? 'CARD')),
+            ]);
+            foreach ($themeIds as $themeId) {
+                $this->connection->insert('transaction_themes', ['transaction_id' => $id, 'theme_id' => $themeId]);
+            }
+            $this->connection->commit();
+        } catch (\Throwable $exception) {
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
+            throw $exception;
+        }
+
+        $this->emailNotifications->notify(
+            $userId,
+            'transaction:'.$id,
+            'Une opération a été enregistrée dans samakalpè',
+            'Une nouvelle opération a été ajoutée à votre espace financier.',
+        );
+        $this->emailNotifications->notifyBudgetThresholds($userId, $id);
+
+        return $this->json(['id' => $id], JsonResponse::HTTP_CREATED);
+    }
+
+    #[Route('/transactions/{id}', name: 'api_transactions_update', methods: ['PATCH'])]
+    public function updateTransaction(string $id, Request $request): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Opération introuvable.'], 404);
+        }
+
+        $data = $request->toArray();
+        $userId = $this->userId();
+        $label = trim((string) ($data['label'] ?? ''));
+        $type = strtoupper((string) ($data['type'] ?? ''));
+        $amount = filter_var($data['amountMinor'] ?? null, FILTER_VALIDATE_INT);
+        $accountId = (string) ($data['accountId'] ?? '');
+        $transferAccountId = (string) ($data['transferAccountId'] ?? '');
+        $date = (string) ($data['transactionDate'] ?? '');
+        $categoryId = !empty($data['categoryId']) ? (string) $data['categoryId'] : null;
+        $themeIds = $data['themeIds'] ?? [];
+
+        if ($label === '' || !in_array($type, ['INCOME', 'EXPENSE', 'TRANSFER'], true) || $amount === false || $amount < 1
+            || !Uuid::isValid($accountId) || !$this->isValidDate($date)
+            || ($type === 'TRANSFER' && (!Uuid::isValid($transferAccountId) || $transferAccountId === $accountId))
+            || !is_array($themeIds) || count($themeIds) > 5 || count(array_unique($themeIds)) !== count($themeIds)) {
+            return $this->json(['error' => 'Vérifiez le libellé, le montant, le compte et la date.'], 422);
+        }
+
+        foreach (array_filter([$accountId, $type === 'TRANSFER' ? $transferAccountId : null]) as $selectedAccountId) {
+            if (!$this->connection->fetchOne(
+                'SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL',
+                ['id' => $selectedAccountId, 'user' => $userId],
+            )) {
+                return $this->json(['error' => 'Un compte sélectionné est introuvable.'], 422);
+            }
+        }
+        if ($categoryId !== null && (!Uuid::isValid($categoryId) || !$this->connection->fetchOne(
+            'SELECT 1 FROM categories WHERE id = :id AND is_active = TRUE AND (user_id = :user OR user_id IS NULL) AND type IN (:type, \'BOTH\')',
+            ['id' => $categoryId, 'user' => $userId, 'type' => $type],
+        ))) {
+            return $this->json(['error' => 'La catégorie sélectionnée est invalide.'], 422);
+        }
+        foreach ($themeIds as $themeId) {
+            if (!is_string($themeId) || !Uuid::isValid($themeId) || !$this->connection->fetchOne(
+                'SELECT 1 FROM themes WHERE id = :id AND user_id = :user AND is_active = TRUE',
+                ['id' => $themeId, 'user' => $userId],
+            )) {
+                return $this->json(['error' => 'Un thème sélectionné est invalide.'], 422);
+            }
+        }
+
+        $this->connection->beginTransaction();
+        try {
+            $updated = $this->connection->update('financial_transactions', [
+                'account_id' => $accountId,
+                'transfer_account_id' => $type === 'TRANSFER' ? $transferAccountId : null,
+                'category_id' => $type === 'TRANSFER' ? null : $categoryId,
+                'type' => $type,
+                'label' => mb_substr($label, 0, 180),
+                'amount_minor' => $amount,
+                'transaction_date' => $date,
+                'description' => trim((string) ($data['description'] ?? '')) ?: null,
+                'payment_method' => strtoupper(mb_substr((string) ($data['paymentMethod'] ?? 'CARD'), 0, 30)),
+                'updated_at' => (new \DateTimeImmutable())->format('Y-m-d H:i:s'),
+            ], ['id' => $id, 'user_id' => $userId, 'deleted_at' => null]);
+            if (!$updated) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Opération introuvable.'], 404);
+            }
+
+            $this->connection->delete('transaction_themes', ['transaction_id' => $id]);
+            foreach ($type === 'TRANSFER' ? [] : $themeIds as $themeId) {
+                $this->connection->insert('transaction_themes', ['transaction_id' => $id, 'theme_id' => $themeId]);
+            }
+            $this->connection->commit();
+        } catch (\Throwable $exception) {
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
+            throw $exception;
+        }
+
+        return $this->json(['message' => 'Opération mise à jour.']);
+    }
+
+    #[Route('/transactions/{id}', name: 'api_transactions_delete', methods: ['DELETE'])]
+    public function deleteTransaction(string $id): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Opération introuvable.'], 404);
+        }
+        $affected = $this->connection->update('financial_transactions', [
+            'deleted_at' => (new \DateTimeImmutable())->format('Y-m-d H:i:s'),
+        ], ['id' => $id, 'user_id' => $this->userId()]);
+
+        return $affected ? $this->json(['message' => 'Opération supprimée.']) : $this->json(['error' => 'Opération introuvable.'], 404);
+    }
+
+    #[Route('/analytics/overview', name: 'api_analytics_overview', methods: ['GET'])]
+    public function overview(Request $request): JsonResponse
+    {
+        $userId = $this->userId();
+        $month = $request->query->get('month', (new \DateTimeImmutable())->format('Y-m'));
+        if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
+            return $this->json(['error' => 'Le mois demandé est invalide.'], 400);
+        }
+        $start = $month.'-01';
+        $end = (new \DateTimeImmutable($start))->modify('+1 month')->format('Y-m-d');
+        $totals = $this->connection->fetchAssociative(
+            'SELECT COALESCE(SUM(CASE WHEN type = \'INCOME\' THEN amount_minor ELSE 0 END), 0) AS income,
+                    COALESCE(SUM(CASE WHEN type = \'EXPENSE\' THEN amount_minor ELSE 0 END), 0) AS expenses,
+                    COUNT(*) AS transaction_count
+             FROM financial_transactions
+             WHERE user_id = :user AND deleted_at IS NULL AND type IN (\'INCOME\', \'EXPENSE\')
+               AND transaction_date >= :start AND transaction_date < :end',
+            ['user' => $userId, 'start' => $start, 'end' => $end],
+        );
+        $balance = $this->connection->fetchOne(
+            'SELECT COALESCE(SUM(a.initial_balance_minor + COALESCE(t.balance_change, 0)), 0)
+             FROM accounts a
+             LEFT JOIN (
+               SELECT movements.account_id, SUM(movements.balance_change) AS balance_change
+               FROM (
+                   SELECT account_id, SUM(CASE WHEN type = \'INCOME\' THEN amount_minor WHEN type IN (\'EXPENSE\', \'TRANSFER\') THEN -amount_minor ELSE 0 END) AS balance_change
+                   FROM financial_transactions WHERE user_id = :user AND deleted_at IS NULL GROUP BY account_id
+                   UNION ALL
+                   SELECT transfer_account_id AS account_id, SUM(amount_minor) AS balance_change
+                   FROM financial_transactions WHERE user_id = :user AND type = \'TRANSFER\' AND deleted_at IS NULL GROUP BY transfer_account_id
+                   UNION ALL
+                   SELECT c.account_id, -SUM(c.amount_minor) AS balance_change
+                   FROM savings_goal_contributions c
+                   JOIN savings_goals g ON g.id = c.savings_goal_id
+                   WHERE g.user_id = :user AND c.account_id IS NOT NULL
+                   GROUP BY c.account_id
+               ) movements
+               GROUP BY movements.account_id
+            ) t ON t.account_id = a.id
+             WHERE a.user_id = :user AND a.archived_at IS NULL',
+            ['user' => $userId],
+        );
+        $cashFlow = $this->cashFlow($userId, $month);
+        $categories = $this->connection->fetchAllAssociative(
+            'SELECT COALESCE(c.name, \'Sans catégorie\') AS name, SUM(t.amount_minor) AS amount_minor, COALESCE(c.color, \'#94A3B8\') AS color
+             FROM financial_transactions t LEFT JOIN categories c ON c.id = t.category_id
+             WHERE t.user_id = :user AND t.type = \'EXPENSE\' AND t.deleted_at IS NULL
+               AND t.transaction_date >= :start AND t.transaction_date < :end
+             GROUP BY c.name, c.color ORDER BY amount_minor DESC LIMIT 6',
+            ['user' => $userId, 'start' => $start, 'end' => $end],
+        );
+        $recent = $this->connection->fetchAllAssociative(
+            'SELECT t.id, t.label, t.type, t.amount_minor AS "amountMinor", t.currency,
+                    t.transaction_date AS "transactionDate", a.name AS "accountName", c.name AS "categoryName"
+             FROM financial_transactions t
+             JOIN accounts a ON a.id = t.account_id
+             LEFT JOIN categories c ON c.id = t.category_id
+             WHERE t.user_id = :user AND t.deleted_at IS NULL AND t.type IN (\'INCOME\', \'EXPENSE\')
+             ORDER BY t.transaction_date DESC, t.created_at DESC LIMIT 5',
+            ['user' => $userId],
+        );
+
+        $income = (int) $totals['income'];
+        $expenses = (int) $totals['expenses'];
+
+        return $this->json([
+            'month' => $month,
+            'currency' => 'EUR',
+            'balanceMinor' => (int) $balance,
+            'incomeMinor' => $income,
+            'expensesMinor' => $expenses,
+            'savingsRate' => $income === 0 ? null : round((($income - $expenses) / $income) * 100, 1),
+            'transactionCount' => (int) $totals['transaction_count'],
+            'cashFlow' => $cashFlow,
+            'categories' => $categories,
+            'recentTransactions' => $recent,
+        ]);
+    }
+
+    #[Route('/analytics/cash-flow', name: 'api_analytics_cash_flow', methods: ['GET'])]
+    public function cashFlowEndpoint(Request $request): JsonResponse
+    {
+        $month = $request->query->get('month', (new \DateTimeImmutable())->format('Y-m'));
+        if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
+            return $this->json(['error' => 'Le mois demandé est invalide.'], 400);
+        }
+
+        return $this->json(['currency' => 'EUR', 'interval' => 'month', 'data' => $this->cashFlow($this->userId(), $month)]);
+    }
+
+    #[Route('/budgets', name: 'api_budgets_list', methods: ['GET'])]
+    public function budgets(): JsonResponse
+    {
+        return $this->json($this->connection->fetchAllAssociative(
+            'SELECT b.id, b.name, b.amount_minor AS "amountMinor", b.start_date AS "startDate", b.end_date AS "endDate",
+                   b.category_id AS "categoryId", b.account_id AS "accountId", a.name AS "accountName",
+                   COALESCE(SUM(t.amount_minor), 0) AS "spentMinor", c.name AS "categoryName"
+             FROM budgets b
+             LEFT JOIN categories c ON c.id = b.category_id
+             LEFT JOIN accounts a ON a.id = b.account_id AND a.user_id = b.user_id
+             LEFT JOIN financial_transactions t ON t.user_id = b.user_id
+                AND (b.account_id IS NULL OR t.account_id = b.account_id)
+                AND (b.category_id IS NULL OR t.category_id = b.category_id)
+                AND t.type = \'EXPENSE\' AND t.deleted_at IS NULL AND t.transaction_date >= b.start_date AND t.transaction_date <= b.end_date
+             WHERE b.user_id = :user AND b.start_date <= CURRENT_DATE AND b.end_date >= CURRENT_DATE
+             GROUP BY b.id, c.name, a.name ORDER BY b.created_at DESC',
+            ['user' => $this->userId()],
+        ));
+    }
+
+    #[Route('/budgets', name: 'api_budgets_create', methods: ['POST'])]
+    public function createBudget(Request $request): JsonResponse
+    {
+        $data = $request->toArray();
+        $name = trim((string) ($data['name'] ?? ''));
+        $amount = filter_var($data['amountMinor'] ?? null, FILTER_VALIDATE_INT);
+        $start = (string) ($data['startDate'] ?? '');
+        $end = (string) ($data['endDate'] ?? '');
+        $accountId = (string) ($data['accountId'] ?? '');
+        $categoryId = !empty($data['categoryId']) ? (string) $data['categoryId'] : null;
+        if ($name === '' || $amount === false || $amount < 1
+            || !$this->isValidDate($start) || !$this->isValidDate($end) || $end < $start
+            || !Uuid::isValid($accountId) || !$this->connection->fetchOne(
+                'SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL',
+                ['id' => $accountId, 'user' => $this->userId()],
+            )
+            || ($categoryId !== null && (!Uuid::isValid($categoryId) || !$this->connection->fetchOne(
+                'SELECT 1 FROM categories WHERE id = :id AND is_active = TRUE AND type IN (\'EXPENSE\', \'BOTH\') AND (user_id = :user OR user_id IS NULL)',
+                ['id' => $categoryId, 'user' => $this->userId()],
+            )))) {
+            return $this->json(['error' => 'Les informations du budget sont invalides.'], 422);
+        }
+        $id = Uuid::v7()->toRfc4122();
+        $this->connection->insert('budgets', [
+            'id' => $id, 'user_id' => $this->userId(), 'name' => mb_substr($name, 0, 100),
+            'amount_minor' => $amount, 'currency' => 'EUR', 'start_date' => $start, 'end_date' => $end,
+            'category_id' => $categoryId, 'account_id' => $accountId,
+        ]);
+
+        return $this->json(['id' => $id], 201);
+    }
+
+    #[Route('/budgets/{id}', name: 'api_budgets_update', methods: ['PATCH'])]
+    public function updateBudget(string $id, Request $request): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Budget introuvable.'], 404);
+        }
+        $data = $request->toArray();
+        $name = trim((string) ($data['name'] ?? ''));
+        $amount = filter_var($data['amountMinor'] ?? null, FILTER_VALIDATE_INT);
+        $start = (string) ($data['startDate'] ?? '');
+        $end = (string) ($data['endDate'] ?? '');
+        $accountId = (string) ($data['accountId'] ?? '');
+        $categoryId = !empty($data['categoryId']) ? (string) $data['categoryId'] : null;
+        if ($name === '' || $amount === false || $amount < 1 || !$this->isValidDate($start) || !$this->isValidDate($end) || $end < $start
+            || !Uuid::isValid($accountId) || !$this->connection->fetchOne(
+                'SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL',
+                ['id' => $accountId, 'user' => $this->userId()],
+            )
+            || ($categoryId !== null && (!Uuid::isValid($categoryId) || !$this->connection->fetchOne(
+                'SELECT 1 FROM categories WHERE id = :id AND is_active = TRUE AND type IN (\'EXPENSE\', \'BOTH\') AND (user_id = :user OR user_id IS NULL)',
+                ['id' => $categoryId, 'user' => $this->userId()],
+            )))) {
+            return $this->json(['error' => 'Les informations du budget sont invalides.'], 422);
+        }
+
+        $updated = $this->connection->update('budgets', [
+            'name' => mb_substr($name, 0, 100), 'amount_minor' => $amount,
+            'start_date' => $start, 'end_date' => $end, 'category_id' => $categoryId, 'account_id' => $accountId,
+        ], ['id' => $id, 'user_id' => $this->userId()]);
+
+        return $updated ? $this->json(['message' => 'Budget mis à jour.']) : $this->json(['error' => 'Budget introuvable.'], 404);
+    }
+
+    #[Route('/budgets/{id}', name: 'api_budgets_delete', methods: ['DELETE'])]
+    public function deleteBudget(string $id): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Budget introuvable.'], 404);
+        }
+        $deleted = $this->connection->delete('budgets', ['id' => $id, 'user_id' => $this->userId()]);
+
+        return $deleted ? $this->json(['message' => 'Budget supprimé.']) : $this->json(['error' => 'Budget introuvable.'], 404);
+    }
+
+    #[Route('/savings-goals', name: 'api_goals_list', methods: ['GET'])]
+    public function savingsGoals(): JsonResponse
+    {
+        return $this->json($this->connection->fetchAllAssociative(
+            'SELECT id, name, description, target_amount_minor AS "targetAmountMinor", saved_amount_minor AS "savedAmountMinor", target_date AS "targetDate", color, status
+             FROM savings_goals WHERE user_id = :user ORDER BY created_at DESC',
+            ['user' => $this->userId()],
+        ));
+    }
+
+    #[Route('/savings-goals', name: 'api_goals_create', methods: ['POST'])]
+    public function createSavingsGoal(Request $request): JsonResponse
+    {
+        $data = $request->toArray();
+        $name = trim((string) ($data['name'] ?? ''));
+        $target = filter_var($data['targetAmountMinor'] ?? null, FILTER_VALIDATE_INT);
+        $targetDate = !empty($data['targetDate']) ? (string) $data['targetDate'] : null;
+        if ($name === '' || $target === false || $target < 1 || ($targetDate !== null && !$this->isValidDate($targetDate))) {
+            return $this->json(['error' => 'Le nom et le montant cible sont obligatoires.'], 422);
+        }
+        $id = Uuid::v7()->toRfc4122();
+        $this->connection->insert('savings_goals', [
+            'id' => $id, 'user_id' => $this->userId(), 'name' => mb_substr($name, 0, 100),
+            'description' => trim((string) ($data['description'] ?? '')) ?: null,
+            'target_amount_minor' => $target, 'saved_amount_minor' => 0, 'currency' => 'EUR',
+            'target_date' => $targetDate,
+            'color' => preg_match('/^#[0-9a-fA-F]{6}$/', (string) ($data['color'] ?? '')) ? $data['color'] : '#6B67E8',
+            'status' => 'ACTIVE',
+        ]);
+
+        return $this->json(['id' => $id], 201);
+    }
+
+    #[Route('/savings-goals/{id}', name: 'api_goal_update', methods: ['PATCH'])]
+    public function updateSavingsGoal(string $id, Request $request): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Objectif introuvable.'], 404);
+        }
+        $data = $request->toArray();
+        $name = trim((string) ($data['name'] ?? ''));
+        $target = filter_var($data['targetAmountMinor'] ?? null, FILTER_VALIDATE_INT);
+        $targetDate = !empty($data['targetDate']) ? (string) $data['targetDate'] : null;
+        if ($name === '' || $target === false || $target < 1 || ($targetDate !== null && !$this->isValidDate($targetDate))) {
+            return $this->json(['error' => 'Le nom, le montant cible ou la date de l’objectif est invalide.'], 422);
+        }
+        $updated = $this->connection->update('savings_goals', [
+            'name' => mb_substr($name, 0, 100),
+            'description' => trim((string) ($data['description'] ?? '')) ?: null,
+            'target_amount_minor' => $target,
+            'target_date' => $targetDate,
+            'color' => preg_match('/^#[0-9a-fA-F]{6}$/', (string) ($data['color'] ?? '')) ? $data['color'] : '#6B67E8',
+        ], ['id' => $id, 'user_id' => $this->userId()]);
+
+        return $updated ? $this->json(['message' => 'Objectif mis à jour.']) : $this->json(['error' => 'Objectif introuvable.'], 404);
+    }
+
+    #[Route('/savings-goals/{id}', name: 'api_goal_delete', methods: ['DELETE'])]
+    public function deleteSavingsGoal(string $id): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Objectif introuvable.'], 404);
+        }
+        $deleted = $this->connection->delete('savings_goals', ['id' => $id, 'user_id' => $this->userId()]);
+
+        return $deleted ? $this->json(['message' => 'Objectif et historique supprimés.']) : $this->json(['error' => 'Objectif introuvable.'], 404);
+    }
+
+    #[Route('/savings-goals/{id}/contributions', name: 'api_goal_contribute', methods: ['POST'])]
+    public function contributeToGoal(string $id, Request $request): JsonResponse
+    {
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Objectif introuvable.'], 404);
+        }
+        $data = $request->toArray();
+        $amount = filter_var($data['amountMinor'] ?? null, FILTER_VALIDATE_INT);
+        $type = strtoupper((string) ($data['type'] ?? 'CONTRIBUTION'));
+        $date = (string) ($data['contributionDate'] ?? (new \DateTimeImmutable())->format('Y-m-d'));
+        $accountId = (string) ($data['accountId'] ?? '');
+        if ($amount === false || $amount < 1 || !in_array($type, ['CONTRIBUTION', 'WITHDRAWAL'], true)
+            || !$this->isValidDate($date) || !Uuid::isValid($accountId)) {
+            return $this->json(['error' => 'Vérifiez le montant, le type et la date du versement.'], 422);
+        }
+
+        $userId = $this->userId();
+        $this->connection->beginTransaction();
+        try {
+            $delta = $type === 'WITHDRAWAL' ? -$amount : $amount;
+            $goal = $this->connection->fetchAssociative(
+                'SELECT id, name, target_amount_minor, saved_amount_minor
+                 FROM savings_goals WHERE id = :id AND user_id = :user FOR UPDATE',
+                ['id' => $id, 'user' => $userId],
+            );
+            if (!$goal) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Objectif introuvable.'], 404);
+            }
+            $account = $this->connection->fetchAssociative(
+                'SELECT id FROM accounts
+                 WHERE id = :account AND user_id = :user AND archived_at IS NULL
+                 FOR UPDATE',
+                ['account' => $accountId, 'user' => $userId],
+            );
+            if (!$account) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Le compte choisi est introuvable ou archivé.'], 422);
+            }
+            if ($type === 'CONTRIBUTION' && $this->accountBalance($accountId, $userId) < $amount) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Le solde disponible de ce compte est insuffisant pour ce versement.'], 422);
+            }
+            $updated = $this->connection->fetchAssociative(
+                'UPDATE savings_goals SET saved_amount_minor = saved_amount_minor + :delta
+                 WHERE id = :id AND user_id = :user AND saved_amount_minor + :delta >= 0
+                 RETURNING saved_amount_minor',
+                ['delta' => $delta, 'id' => $id, 'user' => $userId],
+            );
+            if (!$updated) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Le retrait dépasse le montant déjà épargné sur cet objectif.'], 422);
+            }
+            $contributionId = Uuid::v7()->toRfc4122();
+            $this->connection->insert('savings_goal_contributions', [
+                'id' => $contributionId, 'savings_goal_id' => $id, 'amount_minor' => $delta,
+                'account_id' => $accountId,
+                'contribution_date' => $date,
+                'note' => mb_substr(trim((string) ($data['note'] ?? '')), 0, 180) ?: null,
+            ]);
+            $this->connection->commit();
+        } catch (\Throwable $exception) {
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
+            throw $exception;
+        }
+
+        $target = (int) $goal['target_amount_minor'];
+        if ((int) $goal['saved_amount_minor'] < $target && (int) $updated['saved_amount_minor'] >= $target) {
+            $this->emailNotifications->notify(
+                $userId,
+                sprintf('goal-achieved:%s:%d', $id, $target),
+                'Un objectif d’épargne samakalpè est atteint',
+                sprintf('Félicitations, votre objectif « %s » a atteint son montant cible.', $goal['name']),
+            );
+        }
+
+        return $this->json(['id' => $contributionId], 201);
+    }
+
+    #[Route('/savings-goals/{id}/history', name: 'api_goal_history', methods: ['GET'])]
+    public function savingsGoalHistory(string $id): JsonResponse
+    {
+        if (!Uuid::isValid($id) || !$this->connection->fetchOne(
+            'SELECT 1 FROM savings_goals WHERE id = :id AND user_id = :user',
+            ['id' => $id, 'user' => $this->userId()],
+        )) {
+            return $this->json(['error' => 'Objectif introuvable.'], 404);
+        }
+
+        return $this->json($this->connection->fetchAllAssociative(
+            'SELECT c.id, c.amount_minor AS "amountMinor", c.contribution_date AS "contributionDate",
+                    c.note, c.account_id AS "accountId", a.name AS "accountName"
+             FROM savings_goal_contributions c
+             LEFT JOIN accounts a ON a.id = c.account_id
+             WHERE c.savings_goal_id = :id ORDER BY c.contribution_date DESC',
+            ['id' => $id],
+        ));
+    }
+
+    #[Route('/savings-goals/{id}/contributions/{contributionId}', name: 'api_goal_contribution_update', methods: ['PATCH'])]
+    public function updateSavingsGoalContribution(string $id, string $contributionId, Request $request): JsonResponse
+    {
+        if (!Uuid::isValid($id) || !Uuid::isValid($contributionId)) {
+            return $this->json(['error' => 'Mouvement introuvable.'], 404);
+        }
+
+        $data = $request->toArray();
+        $amount = filter_var($data['amountMinor'] ?? null, FILTER_VALIDATE_INT);
+        $type = strtoupper((string) ($data['type'] ?? ''));
+        $date = (string) ($data['contributionDate'] ?? '');
+        $accountId = (string) ($data['accountId'] ?? '');
+        if ($amount === false || $amount < 1 || !in_array($type, ['CONTRIBUTION', 'WITHDRAWAL'], true)
+            || !$this->isValidDate($date) || !Uuid::isValid($accountId)) {
+            return $this->json(['error' => 'Vérifiez le montant, le type, le compte et la date du mouvement.'], 422);
+        }
+
+        $userId = $this->userId();
+        $this->connection->beginTransaction();
+        try {
+            $goal = $this->connection->fetchAssociative(
+                'SELECT id, name, target_amount_minor, saved_amount_minor
+                 FROM savings_goals WHERE id = :id AND user_id = :user FOR UPDATE',
+                ['id' => $id, 'user' => $userId],
+            );
+            $current = $this->connection->fetchAssociative(
+                'SELECT id, amount_minor, account_id FROM savings_goal_contributions
+                 WHERE id = :contribution AND savings_goal_id = :goal FOR UPDATE',
+                ['contribution' => $contributionId, 'goal' => $id],
+            );
+            if (!$goal || !$current) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Mouvement introuvable.'], 404);
+            }
+
+            if (!$this->connection->fetchOne(
+                'SELECT id FROM accounts WHERE id = :account AND user_id = :user AND archived_at IS NULL FOR UPDATE',
+                ['account' => $accountId, 'user' => $userId],
+            )) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Le compte choisi est introuvable ou archivé.'], 422);
+            }
+
+            $oldDelta = (int) $current['amount_minor'];
+            $newDelta = $type === 'WITHDRAWAL' ? -$amount : $amount;
+            $savedAmount = (int) $goal['saved_amount_minor'] - $oldDelta + $newDelta;
+            if ($savedAmount < 0) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Le retrait dépasse le montant déjà épargné sur cet objectif.'], 422);
+            }
+
+            if ($newDelta > 0) {
+                $availableBalance = $this->accountBalance($accountId, $userId);
+                if ((string) ($current['account_id'] ?? '') === $accountId) {
+                    $availableBalance += $oldDelta;
+                }
+                if ($availableBalance < $amount) {
+                    $this->connection->rollBack();
+
+                    return $this->json(['error' => 'Le solde disponible de ce compte est insuffisant pour ce versement.'], 422);
+                }
+            }
+
+            $this->connection->update('savings_goals', ['saved_amount_minor' => $savedAmount], ['id' => $id, 'user_id' => $userId]);
+            $this->connection->update('savings_goal_contributions', [
+                'amount_minor' => $newDelta,
+                'account_id' => $accountId,
+                'contribution_date' => $date,
+                'note' => mb_substr(trim((string) ($data['note'] ?? '')), 0, 180) ?: null,
+            ], ['id' => $contributionId, 'savings_goal_id' => $id]);
+            $this->connection->commit();
+        } catch (\Throwable $exception) {
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
+            throw $exception;
+        }
+
+        if ((int) $goal['saved_amount_minor'] < (int) $goal['target_amount_minor'] && $savedAmount >= (int) $goal['target_amount_minor']) {
+            $this->emailNotifications->notify(
+                $userId,
+                sprintf('goal-achieved:%s:%d', $id, $goal['target_amount_minor']),
+                'Un objectif d’épargne samakalpè est atteint',
+                sprintf('Félicitations, votre objectif « %s » a atteint son montant cible.', $goal['name']),
+            );
+        }
+
+        return $this->json(['message' => 'Mouvement mis à jour.']);
+    }
+
+    #[Route('/savings-goals/{id}/contributions/{contributionId}', name: 'api_goal_contribution_delete', methods: ['DELETE'])]
+    public function deleteSavingsGoalContribution(string $id, string $contributionId): JsonResponse
+    {
+        if (!Uuid::isValid($id) || !Uuid::isValid($contributionId)) {
+            return $this->json(['error' => 'Mouvement introuvable.'], 404);
+        }
+
+        $userId = $this->userId();
+        $this->connection->beginTransaction();
+        try {
+            $goal = $this->connection->fetchAssociative(
+                'SELECT id, saved_amount_minor FROM savings_goals WHERE id = :id AND user_id = :user FOR UPDATE',
+                ['id' => $id, 'user' => $userId],
+            );
+            $contribution = $this->connection->fetchAssociative(
+                'SELECT id, amount_minor FROM savings_goal_contributions
+                 WHERE id = :contribution AND savings_goal_id = :goal FOR UPDATE',
+                ['contribution' => $contributionId, 'goal' => $id],
+            );
+            if (!$goal || !$contribution) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Mouvement introuvable.'], 404);
+            }
+
+            $savedAmount = (int) $goal['saved_amount_minor'] - (int) $contribution['amount_minor'];
+            if ($savedAmount < 0) {
+                $this->connection->rollBack();
+
+                return $this->json(['error' => 'Le mouvement ne peut pas être supprimé car le solde de l’objectif serait négatif.'], 409);
+            }
+            $this->connection->update('savings_goals', ['saved_amount_minor' => $savedAmount], ['id' => $id, 'user_id' => $userId]);
+            $this->connection->delete('savings_goal_contributions', ['id' => $contributionId, 'savings_goal_id' => $id]);
+            $this->connection->commit();
+        } catch (\Throwable $exception) {
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
+            throw $exception;
+        }
+
+        return $this->json(['message' => 'Mouvement supprimé.']);
+    }
+
+    private function accountBalance(string $accountId, string $userId): int
+    {
+        return (int) $this->connection->fetchOne(
+            'SELECT a.initial_balance_minor
+                    + COALESCE((
+                        SELECT SUM(CASE
+                            WHEN t.account_id = a.id AND t.type = \'INCOME\' THEN t.amount_minor
+                            WHEN t.account_id = a.id THEN -t.amount_minor
+                            ELSE t.amount_minor
+                        END)
+                        FROM financial_transactions t
+                        WHERE t.user_id = a.user_id AND t.deleted_at IS NULL
+                          AND (t.account_id = a.id OR (t.type = \'TRANSFER\' AND t.transfer_account_id = a.id))
+                    ), 0)
+                    - COALESCE((
+                        SELECT SUM(c.amount_minor)
+                        FROM savings_goal_contributions c
+                        JOIN savings_goals g ON g.id = c.savings_goal_id
+                        WHERE g.user_id = a.user_id AND c.account_id = a.id
+                    ), 0)
+             FROM accounts a
+             WHERE a.id = :account AND a.user_id = :user AND a.archived_at IS NULL',
+            ['account' => $accountId, 'user' => $userId],
+        );
+    }
+
+    private function cashFlow(string $userId, string $month): array
+    {
+        $end = (new \DateTimeImmutable($month.'-01'))->modify('+1 month');
+        $start = $end->modify('-5 months')->format('Y-m-d');
+        $data = $this->connection->fetchAllAssociative(
+            'SELECT TO_CHAR(DATE_TRUNC(\'month\', transaction_date), \'YYYY-MM\') AS period,
+                    COALESCE(SUM(CASE WHEN type = \'INCOME\' THEN amount_minor ELSE 0 END), 0) AS income,
+                    COALESCE(SUM(CASE WHEN type = \'EXPENSE\' THEN amount_minor ELSE 0 END), 0) AS expenses
+             FROM financial_transactions
+             WHERE user_id = :user AND deleted_at IS NULL AND type IN (\'INCOME\', \'EXPENSE\')
+               AND transaction_date >= :start AND transaction_date < :end
+             GROUP BY DATE_TRUNC(\'month\', transaction_date) ORDER BY DATE_TRUNC(\'month\', transaction_date)',
+            ['user' => $userId, 'start' => $start, 'end' => $end->format('Y-m-d')],
+        );
+        $byPeriod = [];
+        foreach ($data as $row) {
+            $byPeriod[$row['period']] = $row;
+        }
+        $result = [];
+        $cursor = new \DateTimeImmutable($start);
+        for ($index = 0; $index < 6; $index++) {
+            $period = $cursor->format('Y-m');
+            $row = $byPeriod[$period] ?? ['income' => 0, 'expenses' => 0];
+            $income = (int) $row['income'];
+            $expenses = (int) $row['expenses'];
+            $result[] = ['period' => $period, 'income' => $income, 'expenses' => $expenses];
+            $cursor = $cursor->modify('+1 month');
+        }
+
+        return $result;
+    }
+
+    private function userId(): string
+    {
+        $user = $this->getUser();
+        if (!$user instanceof User) {
+            throw $this->createAccessDeniedException();
+        }
+
+        return $user->getId();
+    }
+
+    private function isValidDate(string $value): bool
+    {
+        $date = \DateTimeImmutable::createFromFormat('!Y-m-d', $value);
+
+        return $date !== false && $date->format('Y-m-d') === $value;
+    }
+
+    private function createStarterCategories(string $userId): void
+    {
+        $categories = [
+            ['Logement', 'EXPENSE', '#F3A452', 'house'],
+            ['Alimentation', 'EXPENSE', '#57B894', 'shopping-basket'],
+            ['Transport', 'EXPENSE', '#628CE8', 'car-front'],
+            ['Loisirs', 'EXPENSE', '#A076D2', 'sparkles'],
+            ['Santé', 'EXPENSE', '#E17C8A', 'heart-pulse'],
+            ['Salaire', 'INCOME', '#49A88D', 'briefcase-business'],
+            ['Autres revenus', 'INCOME', '#66A3D2', 'circle-dollar-sign'],
+        ];
+        foreach ($categories as [$name, $type, $color, $icon]) {
+            $this->connection->insert('categories', [
+                'id' => Uuid::v7()->toRfc4122(), 'user_id' => $userId, 'name' => $name, 'type' => $type,
+                'color' => $color, 'icon' => $icon, 'is_system' => false, 'is_active' => true,
+            ], ['is_system' => ParameterType::BOOLEAN, 'is_active' => ParameterType::BOOLEAN]);
+        }
+    }
+}

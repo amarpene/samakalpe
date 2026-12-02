@@ -1,0 +1,68 @@
+# Local environment files and secrets (keep sample templates)
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Dependencies
+/vendor/
+/node_modules/
+/backend/vendor/
+/frontend/node_modules/
+
+# Framework caches and generated frontend output
+/backend/var/
+/backend/.phpunit.cache/
+/frontend/dist/
+/frontend/dist-ssr/
+/.vite/
+**/.vite/
+/coverage/
+**/coverage/
+/playwright-report/
+/test-results/
+
+# Local Docker overrides
+/compose.override.yaml
+/backend/compose.override.yaml
+
+# IDE and operating-system files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*.code-workspace
+
+# Logs and temporary files
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+*.tmp
+
+# Private keys and local database snapshots
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.backup
+
+# Symfony local-only files and generated bundles
+/backend/.env.local
+/backend/.env.*.local
+/backend/config/secrets/**/*.decrypt.private.php
+/backend/public/bundles/

@@ -1,0 +1,137 @@
+# samakalpè
+
+Application de gestion des finances personnelles en français, avec un frontend React/TypeScript, une API Symfony et PostgreSQL.
+
+## Démarrage avec Docker
+
+Prérequis : Docker Desktop avec Docker Compose.
+
+Depuis la racine du projet :
+
+```powershell
+docker compose up --build
+```
+
+Ouvrir [http://localhost:5173](http://localhost:5173), puis créer un compte. L’API est disponible sur `http://localhost:8000/api/v1/health`.
+
+Les services exposés sont le frontend Vite (`5173`), Symfony (`8000`) et PostgreSQL (`5432`). Les données PostgreSQL persistent dans le volume `finora-postgres`. Les identifiants de base de données du compose sont réservés au développement local : ne pas les réutiliser en production.
+
+Arrêt :
+
+```powershell
+docker compose down
+```
+
+Pour repartir avec une base vide, supprimer explicitement le volume de développement :
+
+```powershell
+docker compose down --volumes
+```
+
+## Démarrage local sans conteneur applicatif
+
+Prérequis : PHP 8.4+, Composer, Node.js 22+ et Docker Desktop (pour PostgreSQL).
+
+Terminal 1 — base de données :
+
+```powershell
+docker compose up -d database
+```
+
+Terminal 2 — API :
+
+```powershell
+Set-Location backend
+Copy-Item .env.example .env.local
+composer install
+php bin/console doctrine:migrations:migrate --no-interaction
+php -S 127.0.0.1:8000 -t public public/index.php
+```
+
+Terminal 3 — interface :
+
+```powershell
+Set-Location frontend
+npm ci
+npm run dev
+```
+
+L’application locale est disponible sur `http://localhost:5173`. Le proxy Vite transmet `/api` à Symfony. Le fichier `backend/.env.local` reste local et doit contenir un secret `APP_SECRET` dédié.
+
+## Fonctionnalités déjà opérationnelles
+
+- Inscription, connexion et déconnexion par session HTTP sécurisée et jeton CSRF.
+- Isolation des comptes et données par utilisateur.
+- Comptes financiers en euros et calcul des soldes en centimes, avec suppression définitive des données liées.
+- Recettes et dépenses avec catégorie, recherche, filtres et suppression logique.
+- Synthèse mensuelle, flux des six derniers mois, répartition des dépenses et historique récent.
+- Budgets périodiques rattachés à un compte et progression par rapport aux dépenses de ce compte.
+- Objectifs d’épargne, versements et retraits transférés entre objectifs et comptes, sans les compter comme des dépenses.
+- Catégories personnalisables et thèmes avec synthèse des recettes/dépenses associées.
+- Exports CSV, JSON et PDF.
+- Réinitialisation de mot de passe et notifications par e-mail via le relais SMTP Brevo.
+- Notifications visibles dans l’application lors de la création d’un compte et d’une opération, avec compteur de non-lues et marquage comme lu.
+- Interface responsive, thème clair/sombre et formulaires validés.
+- Préférences utilisateur de devise et de langue (français, anglais, espagnol), avec conversion des montants affichés depuis l’euro et formats régionaux adaptés.
+- Connexion de comptes bancaires via Bridge, avec import et synchronisation des comptes et opérations.
+- Migrations PostgreSQL versionnées.
+
+Pour activer Bridge, renseignez `BRIDGE_CLIENT_ID` et `BRIDGE_CLIENT_SECRET` dans `backend/.env.local` (ou dans les variables d’environnement du déploiement), puis appliquez les migrations PostgreSQL. Après le retour de Bridge, les comptes et opérations sont synchronisés depuis son API. Les transferts internes sont exclus des indicateurs de revenus et dépenses. Avant une mise en production, configurez des identifiants et un secret dédiés, le HTTPS et une stratégie de sauvegarde PostgreSQL.
+
+## API principale
+
+Préfixe : `/api/v1`
+
+| Méthode | Route | Usage |
+|---|---|---|
+| `GET` | `/health` | Vérification de l’API |
+| `POST` | `/banking/connect` | Créer une session Bridge pour connecter ou gérer une banque |
+| `POST` | `/banking/sync` | Synchroniser les comptes et opérations Bridge de l’utilisateur connecté |
+| `GET` | `/auth/csrf` | Jeton CSRF de session |
+| `POST` | `/auth/register` | Création d’un compte utilisateur |
+| `POST` | `/auth/login` | Connexion par session |
+| `POST` | `/auth/logout` | Déconnexion |
+| `POST` | `/auth/forgot-password`, `/auth/reset-password` | Réinitialisation sécurisée du mot de passe par e-mail |
+| `GET` | `/auth/me` | Profil courant |
+| `GET` | `/notifications` | Notifications récentes et nombre de notifications non lues |
+| `POST` | `/notifications/{id}/read` | Marquer une notification comme lue |
+| `PATCH` | `/auth/preferences` | Mise à jour de la devise et de la langue |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/accounts` et `/accounts/{id}` | Créer/modifier les comptes ; `DELETE` supprime définitivement le compte et ses données liées |
+| `GET` | `/categories` | Catégories disponibles |
+| `POST`, `PATCH`, `DELETE` | `/categories` et `/categories/{id}` | Gérer les catégories personnalisées |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/transactions` et `/transactions/{id}` | Rechercher, créer, modifier et supprimer logiquement recettes/dépenses (chaque opération est liée à son compte) |
+| `GET` | `/transactions/export.csv` | Export CSV des transactions |
+| `GET` | `/export/data.json` | Sauvegarde JSON des données utilisateur |
+| `POST` | `/transfers` | Virement entre deux comptes du même utilisateur |
+| `GET` | `/analytics/overview` | Indicateurs du mois |
+| `GET` | `/analytics/cash-flow` | Historique mensuel |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/budgets` et `/budgets/{id}` | CRUD des budgets actifs, associés à un compte et éventuellement à une catégorie |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/savings-goals` et `/savings-goals/{id}` | CRUD des objectifs d’épargne |
+| `GET` | `/savings-goals/{id}/history` | Historique des mouvements d’objectif |
+| `POST`, `PATCH`, `DELETE` | `/savings-goals/{id}/contributions` et `/savings-goals/{id}/contributions/{contributionId}` | CRUD des mouvements d’objectif, rattachés au compte débité/crédité |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/themes` et `/themes/{id}` | Gérer les thèmes |
+| `GET` | `/themes/{id}/analytics` | Synthèse d’un thème |
+
+Les montants API sont des entiers en centimes et restent stockés en euros. La devise choisie dans les préférences ne modifie que l’affichage et utilise les taux publics Frankfurter ; une erreur de taux est signalée sans afficher de conversion erronée. La préférence de langue adapte les formats régionaux de dates et de montants.
+
+Les nouveaux budgets sont associés à un compte et ne comptabilisent que ses dépenses. Les budgets créés avant cette évolution restent globaux tant qu’ils ne sont pas modifiés et associés à un compte. La liste des opérations accepte `accountId` pour filtrer un compte ; les virements apparaissent pour le compte source comme pour le compte destinataire. Les mouvements d’objectifs peuvent être corrigés ou supprimés ; leur impact est recalculé sur le solde de l’objectif et du compte.
+
+La suppression d’un compte est définitive : elle efface ses opérations (ainsi que les virements liés dans leur intégralité), budgets et mouvements d’objectif. Les soldes des objectifs sont recalculés. Si cela rendait un objectif négatif, la suppression est refusée pour préserver la cohérence.
+
+### Courriels et notifications
+
+L’envoi utilise PHPMailer via le relais SMTP Brevo (`smtp-relay.brevo.com`, port `587`, TLS). Renseignez `SMTP_USERNAME`, `SMTP_PASSWORD` et `SMTP_FROM_EMAIL` dans le fichier `.env` à la racine pour Docker Compose, ou dans `backend/.env.local` pour un démarrage local. `SMTP_FROM_EMAIL` doit être une adresse autorisée/validée dans Brevo. Les identifiants sont vides par défaut et ne sont pas inclus dans le dépôt. La configuration accepte aussi le port `465` avec `SMTP_ENCRYPTION=ssl`.
+
+Les e-mails servent aux liens de réinitialisation de mot de passe et aux notifications de connexion, opérations, budgets et objectifs d’épargne, ainsi qu’au message de bienvenue après inscription. Les notifications d’inscription et d’opération sont aussi visibles dans la cloche de l’application. Les liens de réinitialisation expirent après une heure.
+
+## Vérifications
+
+```powershell
+Set-Location frontend
+npm run build
+npm run lint
+
+Set-Location ..\backend
+php bin/console lint:container
+php bin/console doctrine:migrations:status
+```
