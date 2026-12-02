@@ -1,6 +1,9 @@
 {
   "services": {
-    "frontend": { "root": "frontend/" },
+    "frontend": {
+      "root": "frontend/",
+      "framework": "vite"
+    },
     "backend": {
       "root": "backend/",
       "framework": "express",
