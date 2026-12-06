@@ -124,6 +124,12 @@ L’envoi utilise PHPMailer via le relais SMTP Brevo (`smtp-relay.brevo.com`, po
 
 Les e-mails servent aux liens de réinitialisation de mot de passe et aux notifications de connexion, opérations, budgets et objectifs d’épargne, ainsi qu’au message de bienvenue après inscription. Les notifications d’inscription et d’opération sont aussi visibles dans la cloche de l’application. Les liens de réinitialisation expirent après une heure.
 
+## Déploiement sur Vercel
+
+Le fichier `vercel.json` déploie le frontend Vite et le backend Symfony comme deux services du même projet. Le backend utilise le `Dockerfile` du dossier `backend` et écoute sur le port `PORT` fourni par Vercel.
+
+Configurez dans les variables d’environnement Vercel, au minimum, `APP_ENV=prod`, `APP_DEBUG=0`, un `APP_SECRET` unique et une `DATABASE_URL` pointant vers une base PostgreSQL accessible depuis Vercel. Configurez également `APP_FRONTEND_URL` avec le domaine du frontend. Vercel ne fournit pas de base PostgreSQL intégrée : utilisez une base hébergée et appliquez les migrations (`php bin/console doctrine:migrations:migrate --no-interaction`) après sa configuration. Ajoutez les variables SMTP et Bridge si ces fonctionnalités sont utilisées.
+
 ## Vérifications
 
 ```powershell

@@ -16,5 +16,5 @@ COPY . .
 RUN cp .env.example .env
 RUN composer dump-autoload --no-interaction --optimize
 
-EXPOSE 8000
-CMD ["php", "-S", "0.0.0.0:8000", "-t", "public", "public/index.php"]
+EXPOSE 80
+CMD ["sh", "-c", "php -S 0.0.0.0:${PORT:-80} -t public public/index.php"]
