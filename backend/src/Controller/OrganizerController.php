@@ -22,7 +22,8 @@ final class OrganizerController extends AbstractController
     public function categories(): JsonResponse
     {
         return $this->json($this->connection->fetchAllAssociative(
-            'SELECT id, name, type, color, icon, parent_id AS "parentId", is_system AS "isSystem"
+            'SELECT id, name, type, color, icon, parent_id AS "parentId", is_system AS "isSystem",
+                    bridge_category_id IS NOT NULL AS "isBridge"
              FROM categories WHERE is_active = TRUE AND (user_id = :user OR user_id IS NULL)
              ORDER BY is_system DESC, name',
             ['user' => $this->userId()],
@@ -244,7 +245,9 @@ final class OrganizerController extends AbstractController
         if (!Uuid::isValid($id)) {
             return false;
         }
-        $ownerCondition = $includeSystem ? '(user_id = :user OR user_id IS NULL)' : 'user_id = :user';
+        $ownerCondition = $includeSystem
+            ? '(user_id = :user OR user_id IS NULL)'
+            : 'user_id = :user AND is_system = FALSE';
 
         return (bool) $this->connection->fetchOne(
             'SELECT 1 FROM categories WHERE id = :id AND is_active = TRUE AND '.$ownerCondition,

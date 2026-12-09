@@ -24,6 +24,7 @@ services:
       APP_SECRET: ${APP_SECRET:-finora-local-development-secret}
       DATABASE_URL: ${DATABASE_URL:-postgresql://finora:finora@database:5432/finora?serverVersion=16&charset=utf8}
       APP_FRONTEND_URL: ${APP_FRONTEND_URL:-http://localhost:5173}
+      OPEN_EXCHANGE_RATES_APP_ID: ${OPEN_EXCHANGE_RATES_APP_ID:-}
       SMTP_HOST: ${SMTP_HOST:-smtp-relay.brevo.com}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_ENCRYPTION: ${SMTP_ENCRYPTION:-tls}

@@ -60,31 +60,19 @@ export interface AuthUser {
   locale: string
 }
 
-export interface FrankfurterRates {
-  amount: number
+export interface OpenExchangeRates {
   base: string
   date: string
+  timestamp: number
   rates: Record<string, number>
 }
 
-export async function fetchFrankfurterCurrencies(): Promise<Record<string, string>> {
-  const response = await fetch('https://api.frankfurter.dev/v1/currencies')
-  if (!response.ok) throw new Error('Impossible de charger la liste des devises.')
-  return await response.json() as Record<string, string>
+export async function fetchOpenExchangeCurrencies(): Promise<Record<string, string>> {
+  return (await http.get<Record<string, string>>('/currencies')).data
 }
 
-export async function fetchFrankfurterRates(base: string, symbols?: string): Promise<FrankfurterRates> {
-  const params = new URLSearchParams({ base })
-  if (symbols) params.set('symbols', symbols)
-  const response = await fetch(`https://api.frankfurter.dev/v1/latest?${params}`)
-  if (!response.ok) throw new Error('Impossible de charger les taux de change.')
-
-  const data = await response.json() as FrankfurterRates
-  if (typeof data.date !== 'string' || !data.rates || Object.values(data.rates).some((rate) => !Number.isFinite(rate) || rate <= 0)) {
-    throw new Error('La réponse des taux de change est invalide.')
-  }
-  if (symbols && !data.rates[symbols]) throw new Error(`Le taux ${base}/${symbols} est indisponible.`)
-  return data
+export async function fetchOpenExchangeRates(): Promise<OpenExchangeRates> {
+  return (await http.get<OpenExchangeRates>('/exchange-rates')).data
 }
 
 export interface NotificationItem {
@@ -107,8 +95,18 @@ export interface Account {
   bankName: string | null
   currency: string
   color: string
+  isBridge: boolean
   initialBalanceMinor: number | string
   balanceMinor: number | string
+}
+
+export interface BridgeAccountOption {
+  accountId: string
+  name: string
+  type: string
+  currency: string
+  bridgeBalanceMinor: number
+  identifier: string | null
 }
 
 export interface Category {
@@ -119,6 +117,7 @@ export interface Category {
   icon: string
   parentId?: string | null
   isSystem?: boolean
+  isBridge?: boolean
 }
 
 export interface Theme {
@@ -201,11 +200,24 @@ const localeCodes: Record<string, string> = { fr: 'fr-FR', en: 'en-US', es: 'es-
 let displayCurrency = 'EUR'
 let displayLocale = 'fr'
 let exchangeRates: Record<string, number> = { EUR: 1 }
+let moneyFormattingRevision = 0
+const moneyFormattingListeners = new Set<() => void>()
 
 export function configureMoneyFormatting(currency: string, locale: string, rates: Record<string, number>) {
   displayCurrency = currency
   displayLocale = locale
   exchangeRates = rates
+  moneyFormattingRevision += 1
+  moneyFormattingListeners.forEach((listener) => listener())
+}
+
+export function subscribeMoneyFormatting(listener: () => void) {
+  moneyFormattingListeners.add(listener)
+  return () => moneyFormattingListeners.delete(listener)
+}
+
+export function getMoneyFormattingRevision() {
+  return moneyFormattingRevision
 }
 
 export function getFormattingLocale() {
@@ -217,10 +229,15 @@ export function getDisplayCurrency() {
 }
 
 export function formatMoney(minor: number | string, currency = 'EUR') {
+  const amount = Number(minor) / 100
+  if (currency === displayCurrency) {
+    return new Intl.NumberFormat(getFormattingLocale(), { style: 'currency', currency: displayCurrency }).format(amount)
+  }
+
   const sourceRate = exchangeRates[currency]
   const targetRate = exchangeRates[displayCurrency]
   if (!sourceRate || !targetRate) return '—'
-  const convertedAmount = Number(minor) / 100 / sourceRate * targetRate
+  const convertedAmount = amount / sourceRate * targetRate
   return new Intl.NumberFormat(getFormattingLocale(), { style: 'currency', currency: displayCurrency }).format(convertedAmount)
 }
 

@@ -4,6 +4,8 @@ namespace App\Controller;
 
 use App\Entity\User;
 use App\Service\EmailNotificationService;
+use App\Service\OpenExchangeRatesException;
+use App\Service\OpenExchangeRatesService;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\DBAL\ParameterType;
@@ -20,12 +22,6 @@ use Symfony\Component\Uid\Uuid;
 #[Route('/api/v1')]
 final class ApiController extends AbstractController
 {
-    private const SUPPORTED_CURRENCIES = [
-        'AUD', 'BRL', 'CAD', 'CHF', 'CNY', 'CZK', 'DKK', 'EUR', 'GBP', 'HKD',
-        'HUF', 'IDR', 'ILS', 'INR', 'ISK', 'JPY', 'KRW', 'MXN', 'MYR', 'NOK', 'NZD',
-        'PHP', 'PLN', 'RON', 'SEK', 'SGD', 'THB', 'TRY', 'USD', 'ZAR',
-    ];
-
     public function __construct(
         private readonly Connection $connection,
         private readonly EntityManagerInterface $entityManager,
@@ -124,7 +120,7 @@ final class ApiController extends AbstractController
     }
 
     #[Route('/auth/preferences', name: 'api_preferences_update', methods: ['PATCH'])]
-    public function updatePreferences(Request $request): JsonResponse
+    public function updatePreferences(Request $request, OpenExchangeRatesService $exchangeRates): JsonResponse
     {
         /** @var User $user */
         $user = $this->getUser();
@@ -132,9 +128,15 @@ final class ApiController extends AbstractController
         $currency = strtoupper((string) ($data['currency'] ?? ''));
         $locale = (string) ($data['locale'] ?? '');
 
-        if (!in_array($currency, self::SUPPORTED_CURRENCIES, true)
-            || !in_array($locale, ['fr', 'en', 'es'], true)) {
+        if (preg_match('/^[A-Z]{3}$/', $currency) !== 1 || !in_array($locale, ['fr', 'en', 'es'], true)) {
             return $this->json(['error' => 'La devise ou la langue sélectionnée n’est pas prise en charge.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        try {
+            if (!array_key_exists($currency, $exchangeRates->currencies())) {
+                return $this->json(['error' => 'La devise sélectionnée n’est pas prise en charge.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+            }
+        } catch (OpenExchangeRatesException $error) {
+            return $this->json(['error' => $error->getMessage()], $error->statusCode);
         }
 
         $this->connection->update('users', ['currency' => $currency, 'locale' => $locale], ['id' => $user->getId()]);
@@ -196,6 +198,7 @@ final class ApiController extends AbstractController
         $accounts = $this->connection->fetchAllAssociative(
             'SELECT a.id, a.name, a.type, a.bank_name AS "bankName", a.currency, a.color,
                     a.initial_balance_minor AS "initialBalanceMinor", a.created_at AS "createdAt",
+                    EXISTS(SELECT 1 FROM bridge_accounts ba WHERE ba.user_id = a.user_id AND ba.account_id = a.id) AS "isBridge",
                     a.initial_balance_minor + COALESCE(t.balance_change, 0) AS "balanceMinor"
              FROM accounts a
              LEFT JOIN (
@@ -224,7 +227,7 @@ final class ApiController extends AbstractController
     }
 
     #[Route('/accounts', name: 'api_accounts_create', methods: ['POST'])]
-    public function createAccount(Request $request): JsonResponse
+    public function createAccount(Request $request, OpenExchangeRatesService $exchangeRates): JsonResponse
     {
         $data = $request->toArray();
         $name = trim((string) ($data['name'] ?? ''));
@@ -234,8 +237,15 @@ final class ApiController extends AbstractController
         $allowedTypes = ['CURRENT', 'SAVINGS', 'CASH', 'INVESTMENT'];
 
         if ($name === '' || !in_array($type, $allowedTypes, true) || $initialBalance === false
-            || !in_array($currency, self::SUPPORTED_CURRENCIES, true)) {
+            || preg_match('/^[A-Z]{3}$/', $currency) !== 1) {
             return $this->json(['error' => 'Les informations du compte sont invalides.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        try {
+            if (!array_key_exists($currency, $exchangeRates->currencies())) {
+                return $this->json(['error' => 'La devise du compte n’est pas prise en charge.'], JsonResponse::HTTP_UNPROCESSABLE_ENTITY);
+            }
+        } catch (OpenExchangeRatesException $error) {
+            return $this->json(['error' => $error->getMessage()], $error->statusCode);
         }
 
         $id = Uuid::v7()->toRfc4122();
@@ -266,6 +276,14 @@ final class ApiController extends AbstractController
         $initialBalance = filter_var($data['initialBalanceMinor'] ?? 0, FILTER_VALIDATE_INT);
         if ($name === '' || !in_array($type, ['CURRENT', 'SAVINGS', 'CASH', 'INVESTMENT'], true) || $initialBalance === false) {
             return $this->json(['error' => 'Le nom ou le type du compte est invalide.'], 422);
+        }
+
+        $isBridgeAccount = (bool) $this->connection->fetchOne(
+            'SELECT 1 FROM bridge_accounts WHERE user_id = :user AND account_id = :account',
+            ['user' => $this->userId(), 'account' => $id],
+        );
+        if ($isBridgeAccount && $initialBalance !== 0) {
+            return $this->json(['error' => 'Le solde d’un compte Bridge est calculé à partir de ses opérations.'], 422);
         }
 
         $updated = $this->connection->update('accounts', [
@@ -553,7 +571,7 @@ final class ApiController extends AbstractController
 
         $this->connection->beginTransaction();
         try {
-            $updated = $this->connection->update('financial_transactions', [
+            $changes = [
                 'account_id' => $accountId,
                 'transfer_account_id' => $type === 'TRANSFER' ? $transferAccountId : null,
                 'category_id' => $type === 'TRANSFER' ? null : $categoryId,
@@ -564,7 +582,16 @@ final class ApiController extends AbstractController
                 'description' => trim((string) ($data['description'] ?? '')) ?: null,
                 'payment_method' => strtoupper(mb_substr((string) ($data['paymentMethod'] ?? 'CARD'), 0, 30)),
                 'updated_at' => (new \DateTimeImmutable())->format('Y-m-d H:i:s'),
-            ], ['id' => $id, 'user_id' => $userId, 'deleted_at' => null]);
+            ];
+            $bridgeTransactionId = $this->connection->fetchOne(
+                'SELECT bridge_transaction_id FROM financial_transactions
+                 WHERE id = :id AND user_id = :user AND deleted_at IS NULL',
+                ['id' => $id, 'user' => $userId],
+            );
+            if ($bridgeTransactionId !== false && $bridgeTransactionId !== null) {
+                $changes['category_is_manual'] = true;
+            }
+            $updated = $this->connection->update('financial_transactions', $changes, ['id' => $id, 'user_id' => $userId, 'deleted_at' => null]);
             if (!$updated) {
                 $this->connection->rollBack();
 
@@ -603,20 +630,33 @@ final class ApiController extends AbstractController
     public function overview(Request $request): JsonResponse
     {
         $userId = $this->userId();
+        $accountId = $request->query->get('accountId');
+        if ($accountId === '') {
+            $accountId = null;
+        }
+        if ($accountId !== null && (!is_string($accountId) || !Uuid::isValid($accountId)
+            || !$this->connection->fetchOne(
+                'SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL',
+                ['id' => $accountId, 'user' => $userId],
+            ))) {
+            return $this->json(['error' => 'Le compte sélectionné est invalide.'], 422);
+        }
         $month = $request->query->get('month', (new \DateTimeImmutable())->format('Y-m'));
         if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
             return $this->json(['error' => 'Le mois demandé est invalide.'], 400);
         }
         $start = $month.'-01';
         $end = (new \DateTimeImmutable($start))->modify('+1 month')->format('Y-m-d');
+        $accountCondition = $accountId === null ? '' : ' AND account_id = :accountId';
+        $accountParameters = $accountId === null ? [] : ['accountId' => $accountId];
         $totals = $this->connection->fetchAssociative(
             'SELECT COALESCE(SUM(CASE WHEN type = \'INCOME\' THEN amount_minor ELSE 0 END), 0) AS income,
                     COALESCE(SUM(CASE WHEN type = \'EXPENSE\' THEN amount_minor ELSE 0 END), 0) AS expenses,
                     COUNT(*) AS transaction_count
              FROM financial_transactions
              WHERE user_id = :user AND deleted_at IS NULL AND type IN (\'INCOME\', \'EXPENSE\')
-               AND transaction_date >= :start AND transaction_date < :end',
-            ['user' => $userId, 'start' => $start, 'end' => $end],
+               AND transaction_date >= :start AND transaction_date < :end'.$accountCondition,
+            ['user' => $userId, 'start' => $start, 'end' => $end] + $accountParameters,
         );
         $balance = $this->connection->fetchOne(
             'SELECT COALESCE(SUM(a.initial_balance_minor + COALESCE(t.balance_change, 0)), 0)
@@ -638,17 +678,17 @@ final class ApiController extends AbstractController
                ) movements
                GROUP BY movements.account_id
             ) t ON t.account_id = a.id
-             WHERE a.user_id = :user AND a.archived_at IS NULL',
-            ['user' => $userId],
+             WHERE a.user_id = :user AND a.archived_at IS NULL'.($accountId === null ? '' : ' AND a.id = :accountId'),
+            ['user' => $userId] + $accountParameters,
         );
-        $cashFlow = $this->cashFlow($userId, $month);
+        $cashFlow = $this->cashFlow($userId, $month, $accountId);
         $categories = $this->connection->fetchAllAssociative(
             'SELECT COALESCE(c.name, \'Sans catégorie\') AS name, SUM(t.amount_minor) AS amount_minor, COALESCE(c.color, \'#94A3B8\') AS color
              FROM financial_transactions t LEFT JOIN categories c ON c.id = t.category_id
              WHERE t.user_id = :user AND t.type = \'EXPENSE\' AND t.deleted_at IS NULL
-               AND t.transaction_date >= :start AND t.transaction_date < :end
+               AND t.transaction_date >= :start AND t.transaction_date < :end'.($accountId === null ? '' : ' AND t.account_id = :accountId').'
              GROUP BY c.name, c.color ORDER BY amount_minor DESC LIMIT 6',
-            ['user' => $userId, 'start' => $start, 'end' => $end],
+            ['user' => $userId, 'start' => $start, 'end' => $end] + $accountParameters,
         );
         $recent = $this->connection->fetchAllAssociative(
             'SELECT t.id, t.label, t.type, t.amount_minor AS "amountMinor", t.currency,
@@ -656,9 +696,9 @@ final class ApiController extends AbstractController
              FROM financial_transactions t
              JOIN accounts a ON a.id = t.account_id
              LEFT JOIN categories c ON c.id = t.category_id
-             WHERE t.user_id = :user AND t.deleted_at IS NULL AND t.type IN (\'INCOME\', \'EXPENSE\')
+             WHERE t.user_id = :user AND t.deleted_at IS NULL AND t.type IN (\'INCOME\', \'EXPENSE\')'.($accountId === null ? '' : ' AND t.account_id = :accountId').'
              ORDER BY t.transaction_date DESC, t.created_at DESC LIMIT 5',
-            ['user' => $userId],
+            ['user' => $userId] + $accountParameters,
         );
 
         $income = (int) $totals['income'];
@@ -681,12 +721,24 @@ final class ApiController extends AbstractController
     #[Route('/analytics/cash-flow', name: 'api_analytics_cash_flow', methods: ['GET'])]
     public function cashFlowEndpoint(Request $request): JsonResponse
     {
+        $userId = $this->userId();
+        $accountId = $request->query->get('accountId');
+        if ($accountId === '') {
+            $accountId = null;
+        }
+        if ($accountId !== null && (!is_string($accountId) || !Uuid::isValid($accountId)
+            || !$this->connection->fetchOne(
+                'SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL',
+                ['id' => $accountId, 'user' => $userId],
+            ))) {
+            return $this->json(['error' => 'Le compte sélectionné est invalide.'], 422);
+        }
         $month = $request->query->get('month', (new \DateTimeImmutable())->format('Y-m'));
         if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
             return $this->json(['error' => 'Le mois demandé est invalide.'], 400);
         }
 
-        return $this->json(['currency' => 'EUR', 'interval' => 'month', 'data' => $this->cashFlow($this->userId(), $month)]);
+        return $this->json(['currency' => 'EUR', 'interval' => 'month', 'data' => $this->cashFlow($userId, $month, $accountId)]);
     }
 
     #[Route('/budgets', name: 'api_budgets_list', methods: ['GET'])]
@@ -1121,19 +1173,24 @@ final class ApiController extends AbstractController
         );
     }
 
-    private function cashFlow(string $userId, string $month): array
+    private function cashFlow(string $userId, string $month, ?string $accountId = null): array
     {
         $end = (new \DateTimeImmutable($month.'-01'))->modify('+1 month');
         $start = $end->modify('-5 months')->format('Y-m-d');
+        $accountCondition = $accountId === null ? '' : ' AND account_id = :accountId';
+        $parameters = ['user' => $userId, 'start' => $start, 'end' => $end->format('Y-m-d')];
+        if ($accountId !== null) {
+            $parameters['accountId'] = $accountId;
+        }
         $data = $this->connection->fetchAllAssociative(
             'SELECT TO_CHAR(DATE_TRUNC(\'month\', transaction_date), \'YYYY-MM\') AS period,
                     COALESCE(SUM(CASE WHEN type = \'INCOME\' THEN amount_minor ELSE 0 END), 0) AS income,
                     COALESCE(SUM(CASE WHEN type = \'EXPENSE\' THEN amount_minor ELSE 0 END), 0) AS expenses
              FROM financial_transactions
              WHERE user_id = :user AND deleted_at IS NULL AND type IN (\'INCOME\', \'EXPENSE\')
-               AND transaction_date >= :start AND transaction_date < :end
+               AND transaction_date >= :start AND transaction_date < :end'.$accountCondition.'
              GROUP BY DATE_TRUNC(\'month\', transaction_date) ORDER BY DATE_TRUNC(\'month\', transaction_date)',
-            ['user' => $userId, 'start' => $start, 'end' => $end->format('Y-m-d')],
+            $parameters,
         );
         $byPeriod = [];
         foreach ($data as $row) {

@@ -61,6 +61,6 @@ export function CategoryBreakdown({ categories }: { categories: Overview['catego
 
   return <div className="category-content">
     <div className="donut-wrap"><ReactEChartsCore echarts={echarts} option={option} style={{ height: 174, width: 174 }} /><div className="donut-center"><small>Total dépensé</small><strong>{formatMoney(total)}</strong></div></div>
-    <div className="category-legend">{categories.slice(0, 5).map((item) => <div className="category-legend-row" key={item.name}><i style={{ background: item.color }} /><span>{item.name}</span><strong>{total ? Math.round(Number(item.amount_minor) / total * 100) : 0}%</strong></div>)}</div>
+    <div className="category-legend">{categories.map((item) => <div className="category-legend-row" key={`${item.name}-${item.color}`}><i style={{ background: item.color }} /><span>{item.name}</span><strong>{total ? Math.round(Number(item.amount_minor) / total * 100) : 0}%</strong></div>)}</div>
   </div>
 }

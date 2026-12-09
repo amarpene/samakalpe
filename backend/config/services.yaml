@@ -16,6 +16,7 @@ parameters:
     smtp_from_name_default: samakalpè
     bridge_client_id_default: ''
     bridge_client_secret_default: ''
+    open_exchange_rates_app_id_default: ''
 
 services:
     # default configuration for services in *this* file
@@ -35,3 +36,6 @@ services:
             $clientId: '%env(default:bridge_client_id_default:BRIDGE_CLIENT_ID)%'
             $clientSecret: '%env(default:bridge_client_secret_default:BRIDGE_CLIENT_SECRET)%'
             $frontendUrl: '%env(APP_FRONTEND_URL)%'
+    App\Service\OpenExchangeRatesService:
+        arguments:
+            $appId: '%env(default:open_exchange_rates_app_id_default:OPEN_EXCHANGE_RATES_APP_ID)%'

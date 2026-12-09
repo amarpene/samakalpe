@@ -56,7 +56,7 @@ npm ci
 npm run dev
 ```
 
-L’application locale est disponible sur `http://localhost:5173`. Le proxy Vite transmet `/api` à Symfony. Le fichier `backend/.env.local` reste local et doit contenir un secret `APP_SECRET` dédié.
+L’application locale est disponible sur `http://localhost:5173`. Le proxy Vite transmet `/api` à Symfony. Le fichier `backend/.env.local` reste local et doit contenir un secret `APP_SECRET` dédié ainsi que `OPEN_EXCHANGE_RATES_APP_ID` avec une clé Open Exchange Rates. Pour Docker Compose, définissez `OPEN_EXCHANGE_RATES_APP_ID` dans l’environnement ou dans le fichier `.env` à la racine du dépôt.
 
 ## Fonctionnalités déjà opérationnelles
 
@@ -73,10 +73,11 @@ L’application locale est disponible sur `http://localhost:5173`. Le proxy Vite
 - Notifications visibles dans l’application lors de la création d’un compte et d’une opération, avec compteur de non-lues et marquage comme lu.
 - Interface responsive, thème clair/sombre et formulaires validés.
 - Préférences utilisateur de devise et de langue (français, anglais, espagnol), avec conversion des montants affichés depuis l’euro et formats régionaux adaptés.
+- Liste des devises et taux de change Open Exchange Rates, utilisés dans les paramètres, le convertisseur et l’affichage des montants.
 - Connexion de comptes bancaires via Bridge, avec import et synchronisation des comptes et opérations.
 - Migrations PostgreSQL versionnées.
 
-Pour activer Bridge, renseignez `BRIDGE_CLIENT_ID` et `BRIDGE_CLIENT_SECRET` dans `backend/.env.local` (ou dans les variables d’environnement du déploiement), puis appliquez les migrations PostgreSQL. Après le retour de Bridge, les comptes et opérations sont synchronisés depuis son API. Les transferts internes sont exclus des indicateurs de revenus et dépenses. Avant une mise en production, configurez des identifiants et un secret dédiés, le HTTPS et une stratégie de sauvegarde PostgreSQL.
+Pour activer Bridge, renseignez `BRIDGE_CLIENT_ID` et `BRIDGE_CLIENT_SECRET` dans `backend/.env.local` (ou dans les variables d’environnement du déploiement), puis appliquez les migrations PostgreSQL. Après le retour de Bridge, l’application demande à l’utilisateur de choisir un compte parmi ceux dont l’accès est activé ; seules les opérations de ce compte sont synchronisées. Lors de cette synchronisation, l’application récupère aussi la taxonomie de catégories Bridge (`GET /v3/aggregation/categories`) dans la langue du profil, puis associe les catégories fournies avec les opérations. Bridge doit activer cette fonctionnalité pour les identifiants de l’intégration ; si elle ne l’est pas, les opérations restent importées et un avertissement permet à l’utilisateur de les catégoriser manuellement. Les catégories Bridge sont disponibles en plus des catégories que l’utilisateur peut créer lui-même. Une catégorie choisie manuellement sur une opération importée est conservée lors des synchronisations suivantes. Le solde des comptes Bridge part de zéro et évolue selon les opérations et mouvements comptabilisés, sans être recalé sur le solde courant renvoyé par Bridge. Il représente donc le flux de l’historique fourni par Bridge, pas nécessairement le solde bancaire réel si cet historique est incomplet. Les soldes initiaux synthétiques des comptes Bridge existants sont remis à zéro par migration ; les comptes Bridge n’acceptent ensuite plus de solde initial manuel. Les transferts internes sont exclus des indicateurs de revenus et dépenses. Avant une mise en production, configurez des identifiants et un secret dédiés, le HTTPS et une stratégie de sauvegarde PostgreSQL.
 
 ## API principale
 
@@ -86,7 +87,8 @@ Préfixe : `/api/v1`
 |---|---|---|
 | `GET` | `/health` | Vérification de l’API |
 | `POST` | `/banking/connect` | Créer une session Bridge pour connecter ou gérer une banque |
-| `POST` | `/banking/sync` | Synchroniser les comptes et opérations Bridge de l’utilisateur connecté |
+| `GET` | `/banking/accounts` | Lister les comptes Bridge autorisés à importer |
+| `POST` | `/banking/sync` | Synchroniser le compte Bridge fourni dans `accountId` et ses opérations |
 | `GET` | `/auth/csrf` | Jeton CSRF de session |
 | `POST` | `/auth/register` | Création d’un compte utilisateur |
 | `POST` | `/auth/login` | Connexion par session |
@@ -96,6 +98,8 @@ Préfixe : `/api/v1`
 | `GET` | `/notifications` | Notifications récentes et nombre de notifications non lues |
 | `POST` | `/notifications/{id}/read` | Marquer une notification comme lue |
 | `PATCH` | `/auth/preferences` | Mise à jour de la devise et de la langue |
+| `GET` | `/currencies` | Devises fournies par Open Exchange Rates |
+| `GET` | `/exchange-rates` | Derniers taux Open Exchange Rates (base USD) |
 | `GET`, `POST`, `PATCH`, `DELETE` | `/accounts` et `/accounts/{id}` | Créer/modifier les comptes ; `DELETE` supprime définitivement le compte et ses données liées |
 | `GET` | `/categories` | Catégories disponibles |
 | `POST`, `PATCH`, `DELETE` | `/categories` et `/categories/{id}` | Gérer les catégories personnalisées |
@@ -112,7 +116,7 @@ Préfixe : `/api/v1`
 | `GET`, `POST`, `PATCH`, `DELETE` | `/themes` et `/themes/{id}` | Gérer les thèmes |
 | `GET` | `/themes/{id}/analytics` | Synthèse d’un thème |
 
-Les montants API sont des entiers en centimes et restent stockés en euros. La devise choisie dans les préférences ne modifie que l’affichage et utilise les taux publics Frankfurter ; une erreur de taux est signalée sans afficher de conversion erronée. La préférence de langue adapte les formats régionaux de dates et de montants.
+Les montants API sont des entiers en centimes et restent stockés en euros. La devise choisie dans les préférences ne modifie que l’affichage ; les paramètres et le convertisseur utilisent les devises et taux d’Open Exchange Rates. La clé `OPEN_EXCHANGE_RATES_APP_ID` reste côté serveur, les taux sont mis en cache une heure et la liste des devises une semaine. Les taux sont récupérés avec USD comme devise de base, ce qui permet aussi de calculer les conversions croisées sur les offres qui n’autorisent pas le changement de base. Une erreur de taux est signalée sans afficher de conversion erronée. La préférence de langue adapte les formats régionaux de dates et de montants.
 
 Les nouveaux budgets sont associés à un compte et ne comptabilisent que ses dépenses. Les budgets créés avant cette évolution restent globaux tant qu’ils ne sont pas modifiés et associés à un compte. La liste des opérations accepte `accountId` pour filtrer un compte ; les virements apparaissent pour le compte source comme pour le compte destinataire. Les mouvements d’objectifs peuvent être corrigés ou supprimés ; leur impact est recalculé sur le solde de l’objectif et du compte.
 
@@ -128,7 +132,7 @@ Les e-mails servent aux liens de réinitialisation de mot de passe et aux notifi
 
 Le fichier `vercel.json` déploie le frontend Vite et le backend Symfony comme deux services du même projet. Le backend utilise le `Dockerfile` du dossier `backend` et écoute sur le port `PORT` fourni par Vercel.
 
-Configurez dans les variables d’environnement Vercel, au minimum, `APP_ENV=prod`, `APP_DEBUG=0`, un `APP_SECRET` unique et une `DATABASE_URL` pointant vers une base PostgreSQL accessible depuis Vercel. Configurez également `APP_FRONTEND_URL` avec le domaine du frontend. Vercel ne fournit pas de base PostgreSQL intégrée : utilisez une base hébergée et appliquez les migrations (`php bin/console doctrine:migrations:migrate --no-interaction`) après sa configuration. Ajoutez les variables SMTP et Bridge si ces fonctionnalités sont utilisées.
+Configurez dans les variables d’environnement Vercel, au minimum, `APP_ENV=prod`, `APP_DEBUG=0`, un `APP_SECRET` unique, `OPEN_EXCHANGE_RATES_APP_ID` et une `DATABASE_URL` pointant vers une base PostgreSQL accessible depuis Vercel. Configurez également `APP_FRONTEND_URL` avec le domaine du frontend. Vercel ne fournit pas de base PostgreSQL intégrée : utilisez une base hébergée et appliquez les migrations (`php bin/console doctrine:migrations:migrate --no-interaction`) après sa configuration. Ajoutez les variables SMTP et Bridge si ces fonctionnalités sont utilisées.
 
 ## Vérifications
 

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { Suspense, lazy, useEffect, useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
 import axios from 'axios'
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BrowserRouter, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
@@ -9,10 +9,10 @@ import {
   Landmark, Sparkles, Sun, Tags, Target, TrendingDown, TrendingUp, Wallet, X,
 } from 'lucide-react'
 import {
-  type Account, type AuthUser, type Budget, type Category, type NotificationFeed, type Overview,
+  type Account, type AuthUser, type BridgeAccountOption, type Budget, type Category, type NotificationFeed, type Overview,
   type SavingsGoal, type SavingsGoalContribution, type Theme,
-  type Transaction, configureMoneyFormatting, createTransaction, fetchFrankfurterCurrencies, fetchFrankfurterRates,
-  formatMoney, getErrorMessage, getFormattingLocale, http, parseMoney, refreshCsrfToken,
+  type Transaction, configureMoneyFormatting, createTransaction, fetchOpenExchangeCurrencies, fetchOpenExchangeRates,
+  formatMoney, getErrorMessage, getFormattingLocale, getMoneyFormattingRevision, http, parseMoney, refreshCsrfToken, subscribeMoneyFormatting,
 } from './api'
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 30_000 } } })
@@ -45,15 +45,25 @@ function Samakalpe() {
   const [user, setUser] = useState<AuthUser | null>(null)
   const [checking, setChecking] = useState(true)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('samakalpe-theme') === 'dark' ? 'dark' : 'light')
-  const { data: latestRates, error: latestRatesError } = useQuery({
-    queryKey: ['frankfurter-rates', 'EUR'],
-    queryFn: () => fetchFrankfurterRates('EUR'),
-    staleTime: 60 * 60 * 1000,
+  const [accountPreference, setAccountPreference] = useState<{ userId: string; accountId: string } | null>(null)
+  const { data: accounts } = useQuery({
+    queryKey: ['accounts'],
+    queryFn: async () => (await http.get<Account[]>('/accounts')).data,
+    enabled: Boolean(user),
   })
-  const exchangeRates = useMemo<Record<string, number>>(() => ({ EUR: 1, ...(latestRates?.rates ?? {}) }), [latestRates?.rates])
+  useSyncExternalStore(subscribeMoneyFormatting, getMoneyFormattingRevision, getMoneyFormattingRevision)
+  const { data: latestRates, error: latestRatesError } = useQuery({
+    queryKey: ['open-exchange-rates'],
+    queryFn: fetchOpenExchangeRates,
+    staleTime: 60 * 60 * 1000,
+    enabled: Boolean(user),
+  })
+  const exchangeRates = useMemo<Record<string, number>>(() => latestRates?.rates ?? {}, [latestRates?.rates])
   const selectedCurrency = user?.currency ?? 'EUR'
-  const rateError = selectedCurrency !== 'EUR' && (Boolean(latestRatesError) || Boolean(latestRates && !exchangeRates[selectedCurrency]))
-    ? 'Les taux de change sont indisponibles. Les montants seront affichés après le rétablissement du service.'
+  const rateError = selectedCurrency !== 'EUR' && latestRatesError
+    ? getErrorMessage(latestRatesError)
+    : selectedCurrency !== 'EUR' && latestRates && !exchangeRates[selectedCurrency]
+      ? 'Les taux de change sont indisponibles. Les montants seront affichés après le rétablissement du service.'
     : ''
 
   useEffect(() => {
@@ -76,14 +86,23 @@ function Samakalpe() {
 
   if (checking) return <div className="boot-screen"><BrandMark /><span>Chargement de votre espace…</span></div>
   if (!user) return <AuthScreen onAuthenticated={setUser} />
-  return <AppShell user={user} onLogout={() => setUser(null)} theme={theme} rateError={rateError} onThemeChange={() => setTheme(theme === 'light' ? 'dark' : 'light')}><Routes>
-    <Route path="/" element={<Dashboard />} />
-    <Route path="/transactions" element={<TransactionsPage />} />
+  const preferenceKey = `samakalpe-selected-account:${user.id}`
+  const rememberedAccountId = accountPreference?.userId === user.id
+    ? accountPreference.accountId
+    : localStorage.getItem(preferenceKey) ?? ''
+  const activeAccountId = accounts?.some((account) => account.id === rememberedAccountId) ? rememberedAccountId : ''
+  const changeSelectedAccount = (accountId: string) => {
+    setAccountPreference({ userId: user.id, accountId })
+    localStorage.setItem(preferenceKey, accountId)
+  }
+  return <AppShell user={user} accounts={accounts ?? []} selectedAccountId={activeAccountId} onAccountChange={changeSelectedAccount} onLogout={() => setUser(null)} theme={theme} rateError={rateError} onThemeChange={() => setTheme(theme === 'light' ? 'dark' : 'light')}><Routes>
+    <Route path="/" element={<Dashboard selectedAccountId={activeAccountId} />} />
+    <Route path="/transactions" element={<TransactionsPage selectedAccountId={activeAccountId} />} />
     <Route path="/accounts" element={<AccountsPage defaultCurrency={user.currency} />} />
     <Route path="/currency-converter" element={<CurrencyConverterPage defaultCurrency={user.currency} />} />
     <Route path="/budgets" element={<BudgetsPage />} />
     <Route path="/goals" element={<GoalsPage />} />
-    <Route path="/analytics" element={<AnalyticsPage />} />
+    <Route path="/analytics" element={<AnalyticsPage selectedAccountId={activeAccountId} />} />
     <Route path="/categories" element={<OrganizerPage />} />
     <Route path="/exports" element={<ExportsPage />} />
     <Route path="/settings" element={<SettingsPage user={user} onUpdate={setUser} />} />
@@ -163,7 +182,7 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: AuthUser) => 
   </main>
 }
 
-function AppShell({ children, user, onLogout, theme, rateError, onThemeChange }: { children: ReactNode; user: AuthUser; onLogout: () => void; theme: 'light' | 'dark'; rateError: string; onThemeChange: () => void }) {
+function AppShell({ children, user, accounts, selectedAccountId, onAccountChange, onLogout, theme, rateError, onThemeChange }: { children: ReactNode; user: AuthUser; accounts: Account[]; selectedAccountId: string; onAccountChange: (accountId: string) => void; onLogout: () => void; theme: 'light' | 'dark'; rateError: string; onThemeChange: () => void }) {
   const [mobileOpen, setMobileOpen] = useState(false)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
   const location = useLocation()
@@ -206,7 +225,7 @@ function AppShell({ children, user, onLogout, theme, rateError, onThemeChange }:
       </div>
     </aside>
     <main className="main-area"><header className="topbar"><div className="topbar-left"><button className="icon-button mobile-menu" onClick={() => setMobileOpen(true)} aria-label="Ouvrir la navigation"><Menu size={19} /></button><div className="breadcrumbs"><span>Mon espace</span><ChevronRight size={14} /><strong>{pageTitle}</strong></div></div>
-      <div className="topbar-actions"><div className="today-pill"><CalendarDays size={14} />{new Intl.DateTimeFormat(getFormattingLocale(), { day: 'numeric', month: 'short' }).format(INITIAL_DATE)}</div><button className="icon-button" onClick={onThemeChange} title={theme === 'light' ? 'Activer le thème sombre' : 'Activer le thème clair'}>{theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button><div className="notification-wrap"><button className="icon-button notification-button" aria-label={`Notifications${notificationFeed?.unreadCount ? `, ${notificationFeed.unreadCount} non lue(s)` : ''}`} aria-expanded={notificationsOpen} onClick={() => setNotificationsOpen(!notificationsOpen)}><Bell size={17} />{Boolean(notificationFeed?.unreadCount) && <span className="notification-count">{notificationFeed!.unreadCount > 99 ? '99+' : notificationFeed!.unreadCount}</span>}</button>{notificationsOpen && <section className="notification-panel" aria-label="Notifications"><header className="notification-panel-heading"><strong>Notifications</strong><span>{notificationFeed?.unreadCount ?? 0} non lue(s)</span></header>{notificationsLoading ? <p className="notification-empty">Chargement…</p> : notificationsError ? <p className="notification-error">{getErrorMessage(notificationsError)}</p> : notificationFeed?.items.length ? <div className="notification-list">{notificationFeed.items.map((item) => <button key={item.id} className={`notification-item ${item.readAt ? '' : 'notification-unread'}`} onClick={() => { if (!item.readAt) markNotificationRead.mutate(item.id) }} disabled={markNotificationRead.isPending}><strong>{item.title}</strong><span>{item.message}</span><time dateTime={item.createdAt}>{new Intl.DateTimeFormat(getFormattingLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(item.createdAt))}</time></button>)}</div> : <p className="notification-empty">Aucune notification pour le moment.</p>}</section>}</div><button className="avatar top-avatar" type="button" title="Modifier mes informations personnelles" aria-label="Ouvrir mes informations personnelles" onClick={() => navigate('/settings')}>{initials || 'F'}</button></div>
+      <div className="topbar-actions">{accounts.length > 1 && <label className="account-scope"><CreditCard size={14} /><span>Compte</span><select aria-label="Compte utilisé pour les analyses et les transactions" value={selectedAccountId} onChange={(event) => onAccountChange(event.target.value)}><option value="">Tous les comptes</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>}<div className="today-pill"><CalendarDays size={14} />{new Intl.DateTimeFormat(getFormattingLocale(), { day: 'numeric', month: 'short' }).format(INITIAL_DATE)}</div><button className="icon-button" onClick={onThemeChange} title={theme === 'light' ? 'Activer le thème sombre' : 'Activer le thème clair'}>{theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button><div className="notification-wrap"><button className="icon-button notification-button" aria-label={`Notifications${notificationFeed?.unreadCount ? `, ${notificationFeed.unreadCount} non lue(s)` : ''}`} aria-expanded={notificationsOpen} onClick={() => setNotificationsOpen(!notificationsOpen)}><Bell size={17} />{Boolean(notificationFeed?.unreadCount) && <span className="notification-count">{notificationFeed!.unreadCount > 99 ? '99+' : notificationFeed!.unreadCount}</span>}</button>{notificationsOpen && <section className="notification-panel" aria-label="Notifications"><header className="notification-panel-heading"><strong>Notifications</strong><span>{notificationFeed?.unreadCount ?? 0} non lue(s)</span></header>{notificationsLoading ? <p className="notification-empty">Chargement…</p> : notificationsError ? <p className="notification-error">{getErrorMessage(notificationsError)}</p> : notificationFeed?.items.length ? <div className="notification-list">{notificationFeed.items.map((item) => <button key={item.id} className={`notification-item ${item.readAt ? '' : 'notification-unread'}`} onClick={() => { if (!item.readAt) markNotificationRead.mutate(item.id) }} disabled={markNotificationRead.isPending}><strong>{item.title}</strong><span>{item.message}</span><time dateTime={item.createdAt}>{new Intl.DateTimeFormat(getFormattingLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(item.createdAt))}</time></button>)}</div> : <p className="notification-empty">Aucune notification pour le moment.</p>}</section>}</div><button className="avatar top-avatar" type="button" title="Modifier mes informations personnelles" aria-label="Ouvrir mes informations personnelles" onClick={() => navigate('/settings')}>{initials || 'F'}</button></div>
     </header><div className="page-content">{rateError && user.currency !== 'EUR' && <ErrorBanner message={rateError} />}{children}</div><footer className="app-footer"><span>samakalpè · Vos finances, en clair.</span><span><CircleHelp size={13} /> Vos données restent privées et sécurisées.</span></footer></main>
   </div>
 }
@@ -215,11 +234,12 @@ function NavItem({ to, label, icon: Icon, end, onClick }: { to: string; label: s
   return <NavLink to={to} end={end} onClick={onClick} className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}><Icon size={17} strokeWidth={1.8} /><span>{label}</span>{label === 'Transactions' && <span className="nav-count">↗</span>}</NavLink>
 }
 
-function Dashboard() {
+function Dashboard({ selectedAccountId }: { selectedAccountId: string }) {
   const [month, setMonth] = useState(INITIAL_MONTH)
   const queryClient = useQueryClient()
-  const { data, isLoading, error } = useQuery({ queryKey: ['overview', month], queryFn: async () => (await http.get<Overview>('/analytics/overview', { params: { month } })).data })
+  const { data, isLoading, error } = useQuery({ queryKey: ['overview', month, selectedAccountId], queryFn: async () => (await http.get<Overview>('/analytics/overview', { params: { month, accountId: selectedAccountId || undefined } })).data })
   const { data: accounts = [] } = useQuery({ queryKey: ['accounts'], queryFn: async () => (await http.get<Account[]>('/accounts')).data })
+  const visibleAccounts = selectedAccountId ? accounts.filter((account) => account.id === selectedAccountId) : accounts
   const { data: categories = [] } = useQuery({ queryKey: ['categories'], queryFn: async () => (await http.get<Category[]>('/categories')).data })
   const [formOpen, setFormOpen] = useState(false)
   const addTransaction = useMutation({ mutationFn: createTransaction, onSuccess: async () => { await queryClient.invalidateQueries(); setFormOpen(false) } })
@@ -231,7 +251,7 @@ function Dashboard() {
     {error && <ErrorBanner message={getErrorMessage(error)} />}
     {isLoading ? <LoadingState /> : data ? <>
       <section className="metric-grid metric-grid-three">
-        <MetricCard title="Solde total" value={formatMoney(data.balanceMinor)} icon={<Wallet size={17} />} detail={`${accounts.length} compte${accounts.length > 1 ? 's' : ''} actif${accounts.length > 1 ? 's' : ''}`} tone="blue" prominent />
+        <MetricCard title={selectedAccountId ? 'Solde du compte' : 'Solde total'} value={formatMoney(data.balanceMinor)} icon={<Wallet size={17} />} detail={selectedAccountId ? (visibleAccounts[0]?.name ?? 'Compte sélectionné') : `${accounts.length} compte${accounts.length > 1 ? 's' : ''} actif${accounts.length > 1 ? 's' : ''}`} tone="blue" prominent />
         <MetricCard title="Revenus du mois" value={formatMoney(data.incomeMinor)} icon={<ArrowDownLeft size={17} />} detail="Entrées d’argent" tone="green" />
         <MetricCard title="Dépenses du mois" value={formatMoney(data.expensesMinor)} icon={<ArrowUpRight size={17} />} detail="Sorties d’argent" tone="rose" />
       </section>
@@ -248,8 +268,8 @@ function Dashboard() {
           {data.recentTransactions.length ? <TransactionList rows={data.recentTransactions} /> : <EmptyState title="Votre historique commence ici" copy="Ajoutez votre première recette ou dépense pour suivre votre activité." action={<button className="button button-soft" onClick={() => setFormOpen(true)}><Plus size={15} /> Ajouter une opération</button>} />}
         </article>
         <article className="panel account-panel"><div className="panel-heading"><div><span className="eyebrow">VOTRE PATRIMOINE</span><h2>Mes comptes</h2></div><NavLink to="/accounts" className="icon-link" aria-label="Voir les comptes"><ArrowUpRight size={16} /></NavLink></div>
-          {accounts.length ? <div className="account-list">{accounts.slice(0, 4).map((account) => <div className="account-row" key={account.id}><span className="account-icon" style={{ backgroundColor: `${account.color}18`, color: account.color }}><CreditCard size={16} /></span><span className="account-copy"><strong>{account.name}</strong><small>{account.bankName || accountType(account.type)}</small></span><strong className="account-balance">{formatMoney(account.balanceMinor, account.currency)}</strong></div>)}</div> : <EmptyState title="Aucun compte pour le moment" copy="Créez un compte pour commencer à suivre vos soldes." action={<NavLink className="button button-soft" to="/accounts"><Plus size={15} /> Créer un compte</NavLink>} />}
-          {accounts.length > 0 && <NavLink to="/accounts" className="account-footer">Gérer mes comptes <ArrowUpRight size={14} /></NavLink>}
+          {visibleAccounts.length ? <div className="account-list">{visibleAccounts.slice(0, 4).map((account) => <div className="account-row" key={account.id}><span className="account-icon" style={{ backgroundColor: `${account.color}18`, color: account.color }}><CreditCard size={16} /></span><span className="account-copy"><strong>{account.name}</strong><small>{account.bankName || accountType(account.type)}</small></span><strong className="account-balance">{formatMoney(account.balanceMinor, account.currency)}</strong></div>)}</div> : <EmptyState title="Aucun compte pour le moment" copy="Créez un compte pour commencer à suivre vos soldes." action={<NavLink className="button button-soft" to="/accounts"><Plus size={15} /> Créer un compte</NavLink>} />}
+          {visibleAccounts.length > 0 && <NavLink to="/accounts" className="account-footer">Gérer mes comptes <ArrowUpRight size={14} /></NavLink>}
         </article>
       </section>
     </> : <ErrorBanner message="Les indicateurs n’ont pas pu être chargés." />}
@@ -257,14 +277,13 @@ function Dashboard() {
   </>
 }
 
-function TransactionsPage() {
+function TransactionsPage({ selectedAccountId }: { selectedAccountId: string }) {
   const client = useQueryClient()
   const [search, setSearch] = useState('')
   const [showForm, setShowForm] = useState(false)
   const [editing, setEditing] = useState<Transaction | null>(null)
   const [kind, setKind] = useState('ALL')
-  const [accountId, setAccountId] = useState('')
-  const { data: rows = [], isLoading, error } = useQuery({ queryKey: ['transactions', search, kind, accountId], queryFn: async () => (await http.get<Transaction[]>('/transactions', { params: { search: search || undefined, type: kind === 'ALL' ? undefined : kind, accountId: accountId || undefined } })).data })
+  const { data: rows = [], isLoading, error } = useQuery({ queryKey: ['transactions', search, kind, selectedAccountId], queryFn: async () => (await http.get<Transaction[]>('/transactions', { params: { search: search || undefined, type: kind === 'ALL' ? undefined : kind, accountId: selectedAccountId || undefined } })).data })
   const { data: accounts = [] } = useQuery({ queryKey: ['accounts'], queryFn: async () => (await http.get<Account[]>('/accounts')).data })
   const { data: categories = [] } = useQuery({ queryKey: ['categories'], queryFn: async () => (await http.get<Category[]>('/categories')).data })
   const create = useMutation({ mutationFn: createTransaction, onSuccess: async () => { await client.invalidateQueries(); setShowForm(false) } })
@@ -273,7 +292,7 @@ function TransactionsPage() {
 
   return <>
     <PageHeading eyebrow="SUIVI QUOTIDIEN" title="Transactions" subtitle="Retrouvez et organisez toutes vos opérations." action={<button className="button button-primary" onClick={() => setShowForm(true)}><Plus size={17} /> Ajouter une opération</button>} />
-    <section className="panel table-panel"><div className="table-toolbar"><div className="search-field"><Search size={16} /><input placeholder="Rechercher une opération…" value={search} onChange={(event) => setSearch(event.target.value)} /></div><label className="filter-select"><Filter size={15} /><select value={kind} onChange={(event) => setKind(event.target.value)}><option value="ALL">Tous les types</option><option value="INCOME">Revenus</option><option value="EXPENSE">Dépenses</option><option value="TRANSFER">Virements</option></select><ChevronDown size={14} /></label><label className="filter-select"><CreditCard size={15} /><select aria-label="Filtrer par compte" value={accountId} onChange={(event) => setAccountId(event.target.value)}><option value="">Tous les comptes</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select><ChevronDown size={14} /></label></div>
+    <section className="panel table-panel"><div className="table-toolbar"><div className="search-field"><Search size={16} /><input placeholder="Rechercher une opération…" value={search} onChange={(event) => setSearch(event.target.value)} /></div><label className="filter-select"><Filter size={15} /><select value={kind} onChange={(event) => setKind(event.target.value)}><option value="ALL">Tous les types</option><option value="INCOME">Revenus</option><option value="EXPENSE">Dépenses</option><option value="TRANSFER">Virements</option></select><ChevronDown size={14} /></label></div>
       {(error || update.error || remove.error) && <ErrorBanner message={getErrorMessage(error || update.error || remove.error)} />}{isLoading ? <LoadingState /> : rows.length ? <TransactionList rows={rows} onEdit={setEditing} onDelete={(id) => { if (window.confirm('Supprimer cette opération ?')) remove.mutate(id) }} /> : <EmptyState title={search ? 'Aucun résultat trouvé' : 'Aucune opération enregistrée'} copy={search ? 'Essayez un autre libellé ou vérifiez les filtres.' : 'Ajoutez vos recettes et dépenses pour commencer votre suivi.'} action={!search && <button className="button button-soft" onClick={() => setShowForm(true)}><Plus size={15} /> Ajouter une opération</button>} />}
     </section>
     {(showForm || editing) && <TransactionModal key={editing?.id ?? 'new-transaction'} initial={editing ?? undefined} accounts={accounts} categories={categories} onClose={() => { setShowForm(false); setEditing(null) }} onSubmit={(payload) => editing ? update.mutate({ id: editing.id, payload }) : create.mutate(payload)} busy={editing ? update.isPending : create.isPending} error={editing ? (update.error ? getErrorMessage(update.error) : '') : (create.error ? getErrorMessage(create.error) : '')} />}
@@ -285,6 +304,10 @@ function AccountsPage({ defaultCurrency }: { defaultCurrency: string }) {
   const [showForm, setShowForm] = useState(false)
   const [editing, setEditing] = useState<Account | null>(null)
   const [bridgeNotice, setBridgeNotice] = useState('')
+  const [bridgeCategoryWarning, setBridgeCategoryWarning] = useState('')
+  const [bridgeAccounts, setBridgeAccounts] = useState<BridgeAccountOption[]>([])
+  const [selectedBridgeAccountId, setSelectedBridgeAccountId] = useState('')
+  const [showBridgePicker, setShowBridgePicker] = useState(false)
   const location = useLocation()
   const navigate = useNavigate()
   const { data: accounts = [], isLoading, error } = useQuery({ queryKey: ['accounts'], queryFn: async () => (await http.get<Account[]>('/accounts')).data })
@@ -303,23 +326,39 @@ function AccountsPage({ defaultCurrency }: { defaultCurrency: string }) {
     },
     onSuccess: (url) => window.location.assign(url),
   })
-  const { mutate: synchronizeBridge, error: synchronizationError } = useMutation({
-    mutationFn: async () => (await http.post<{ accountCount: number; transactionCount: number }>('/banking/sync')).data,
-    onSuccess: async ({ accountCount, transactionCount }) => {
+  const {
+    mutate: loadBridgeAccounts,
+    error: bridgeAccountsError,
+  } = useMutation({
+    mutationFn: async () => (await http.get<BridgeAccountOption[]>('/banking/accounts')).data,
+    onSuccess: (options) => {
+      setBridgeAccounts(options)
+      setSelectedBridgeAccountId(options[0]?.accountId ?? '')
+      setShowBridgePicker(true)
+    },
+  })
+  const { mutate: synchronizeBridge, error: synchronizationError, isPending: synchronizingBridge } = useMutation({
+    mutationFn: async (accountId: string) => (await http.post<{ accountCount: number; transactionCount: number; categoryWarning: string | null }>('/banking/sync', { accountId })).data,
+    onSuccess: async ({ accountCount, transactionCount, categoryWarning }) => {
       await client.invalidateQueries()
+      setShowBridgePicker(false)
       setBridgeNotice(`${accountCount} compte${accountCount > 1 ? 's' : ''} et ${transactionCount} opération${transactionCount > 1 ? 's' : ''} synchronisés.`)
+      setBridgeCategoryWarning(categoryWarning ?? '')
     },
   })
 
   useEffect(() => {
     if (new URLSearchParams(location.search).get('bridge') !== 'connected') return
     navigate({ pathname: location.pathname, search: '' }, { replace: true })
-    synchronizeBridge()
-  }, [location.pathname, location.search, navigate, synchronizeBridge])
+    loadBridgeAccounts()
+  }, [location.pathname, location.search, navigate, loadBridgeAccounts])
 
   return <>
-    <PageHeading eyebrow="VOTRE PATRIMOINE" title="Mes comptes" subtitle="Gérez vos comptes et vos soldes." action={<div className="account-actions"><button className="button button-outline" disabled={connectBank.isPending} onClick={() => connectBank.mutate()}><Landmark size={16} /> {connectBank.isPending ? 'Connexion à Bridge…' : 'Connecter une banque'}</button><button className="button button-primary" onClick={() => setShowForm(true)}><Plus size={17} /> Ajouter un compte</button></div>} />
-    {(error || update.error || remove.error || connectBank.error || synchronizationError) && <ErrorBanner message={getErrorMessage(error || update.error || remove.error || connectBank.error || synchronizationError)} />}{bridgeNotice && <div className="notice-success bridge-notice"><Check size={15} />{bridgeNotice}</div>}{isLoading ? <LoadingState /> : accounts.length ? <div className="account-card-grid">{accounts.map((account) => <article className="panel account-card" key={account.id}><div className="account-card-top"><span className="account-icon large" style={{ backgroundColor: `${account.color}18`, color: account.color }}><CreditCard size={19} /></span><div><button className="icon-button" aria-label={`Modifier ${account.name}`} title="Modifier" onClick={() => setEditing(account)}><Pencil size={15} /></button><button className="icon-button" disabled={remove.isPending} aria-label={`Supprimer définitivement ${account.name}`} title="Supprimer définitivement" onClick={() => { if (window.confirm(`Supprimer définitivement « ${account.name} » et toutes les données liées ? Les recettes, dépenses, virements, budgets et mouvements d’épargne associés seront effacés. Les deux côtés des virements concernés seront supprimés. Cette action est irréversible. Si un objectif d’épargne passerait sous zéro, la suppression sera refusée.`)) remove.mutate(account.id) }}><X size={15} /></button></div></div><span className="eyebrow">{accountType(account.type)}</span><h2>{account.name}</h2><p>{account.bankName || 'Compte personnel'} · {account.currency}</p><strong className="account-card-balance">{formatMoney(account.balanceMinor, account.currency)}</strong><div className="account-card-bottom"><span>Solde actuel</span><span className="balance-status"><i /> Actif</span></div></article>)}</div> : <section className="panel"><EmptyState title="Vos comptes, réunis au même endroit" copy="Ajoutez un compte courant, une épargne ou un portefeuille pour calculer votre solde global." action={<button className="button button-soft" onClick={() => setShowForm(true)}><Plus size={15} /> Créer mon premier compte</button>} /></section>}
+    <PageHeading eyebrow="VOTRE PATRIMOINE" title="Mes comptes" subtitle="Gérez vos comptes et vos soldes." action={<div className="account-actions"><button className="button button-outline" disabled={connectBank.isPending} onClick={() => connectBank.mutate()}><Landmark size={16} /> {connectBank.isPending ? 'Connexion à Bridge…' : 'Connecter mon compte'}</button><button className="button button-primary" onClick={() => setShowForm(true)}><Plus size={17} /> Ajouter un compte</button></div>} />
+    {(error || update.error || remove.error || connectBank.error || bridgeAccountsError || synchronizationError) && <ErrorBanner message={getErrorMessage(error || update.error || remove.error || connectBank.error || bridgeAccountsError || synchronizationError)} />}{bridgeNotice && <div className="notice-success bridge-notice"><Check size={15} />{bridgeNotice}</div>}{bridgeCategoryWarning && <div className="notice-error">{bridgeCategoryWarning}</div>}{isLoading ? <LoadingState /> : accounts.length ? <div className="account-card-grid">{accounts.map((account) => <article className="panel account-card" key={account.id}><div className="account-card-top"><span className="account-icon large" style={{ backgroundColor: `${account.color}18`, color: account.color }}><CreditCard size={19} /></span><div><button className="icon-button" aria-label={`Modifier ${account.name}`} title="Modifier" onClick={() => setEditing(account)}><Pencil size={15} /></button><button className="icon-button" disabled={remove.isPending} aria-label={`Supprimer définitivement ${account.name}`} title="Supprimer définitivement" onClick={() => { if (window.confirm(`Supprimer définitivement « ${account.name} » et toutes les données liées ? Les recettes, dépenses, virements, budgets et mouvements d’épargne associés seront effacés. Les deux côtés des virements concernés seront supprimés. Cette action est irréversible. Si un objectif d’épargne passerait sous zéro, la suppression sera refusée.`)) remove.mutate(account.id) }}><X size={15} /></button></div></div><span className="eyebrow">{accountType(account.type)}</span><h2>{account.name}</h2><p>{account.bankName || 'Compte personnel'} · {account.currency}</p><strong className="account-card-balance">{formatMoney(account.balanceMinor, account.currency)}</strong><div className="account-card-bottom"><span>Solde actuel</span><span className="balance-status"><i /> Actif</span></div></article>)}</div> : <section className="panel"><EmptyState title="Vos comptes, réunis au même endroit" copy="Ajoutez un compte courant, une épargne ou un portefeuille pour calculer votre solde global." action={<button className="button button-soft" onClick={() => setShowForm(true)}><Plus size={15} /> Créer mon premier compte</button>} /></section>}
+    {showBridgePicker && <Modal title="Choisir le compte à importer" subtitle="Seules les opérations du compte sélectionné seront synchronisées." onClose={() => setShowBridgePicker(false)}>
+      {bridgeAccounts.length ? <div className="modal-form"><Field label="Compte Bridge"><select autoFocus required value={selectedBridgeAccountId} disabled={synchronizingBridge} onChange={(event) => setSelectedBridgeAccountId(event.target.value)}>      {bridgeAccounts.map((option) => <option key={option.accountId} value={option.accountId}>{option.name}{option.identifier ? ` · ${option.identifier}` : ''} · Solde Bridge : {formatMoney(option.bridgeBalanceMinor, option.currency)}</option>)}</select></Field><div className="modal-actions"><button type="button" className="button button-outline" onClick={() => setShowBridgePicker(false)}>Annuler</button><button type="button" className="button button-primary" disabled={!selectedBridgeAccountId || synchronizingBridge} onClick={() => synchronizeBridge(selectedBridgeAccountId)}>{synchronizingBridge ? 'Synchronisation…' : 'Synchroniser ce compte'}<Check size={16} /></button></div></div> : <div className="modal-form"><p className="notice-error">Aucun compte Bridge n’est actuellement accessible. Vérifiez la sélection des comptes dans Bridge.</p><div className="modal-actions"><button type="button" className="button button-outline" onClick={() => setShowBridgePicker(false)}>Fermer</button></div></div>}
+    </Modal>}
     {(showForm || editing) && <AccountModal key={editing?.id ?? 'new-account'} initial={editing ?? undefined} defaultCurrency={defaultCurrency} onClose={() => { setShowForm(false); setEditing(null) }} onSubmit={(payload) => editing ? update.mutate({ id: editing.id, payload }) : create.mutate(payload)} busy={editing ? update.isPending : create.isPending} error={editing ? (update.error ? getErrorMessage(update.error) : '') : (create.error ? getErrorMessage(create.error) : '')} />}
   </>
 }
@@ -396,7 +435,45 @@ function OrganizerPage() {
     <PageHeading eyebrow="ORGANISER VOS FINANCES" title="Catégories & thèmes" subtitle="Classez vos opérations et suivez les projets qui comptent." action={<button className="button button-primary" onClick={() => setShowForm(true)}><Plus size={17} /> {tab === 'categories' ? 'Nouvelle catégorie' : 'Nouveau thème'}</button>} />
     <div className="organizer-tabs"><button className={tab === 'categories' ? 'selected' : ''} onClick={() => setTab('categories')}>Catégories <span>{categories.length}</span></button><button className={tab === 'themes' ? 'selected' : ''} onClick={() => setTab('themes')}>Thèmes <span>{themes.length}</span></button></div>
     {(categoryError || themeError) && <ErrorBanner message={getErrorMessage(categoryError || themeError)} />}
-    {tab === 'categories' ? loadingCategories ? <LoadingState /> : <section className="panel organizer-list">{categories.length ? categories.map((category) => <div className="organizer-row" key={category.id}><span className="category-mini" style={{ backgroundColor: `${category.color}18`, color: category.color }}><Tags size={17} /></span><span className="organizer-copy"><strong>{category.name}</strong><small>{category.type === 'INCOME' ? 'Revenu' : category.type === 'EXPENSE' ? 'Dépense' : 'Revenu et dépense'}{category.isSystem ? ' · Par défaut' : ''}</small></span>{!category.isSystem && <><button className="icon-button" aria-label={`Modifier ${category.name}`} onClick={() => setEditing({ id: category.id, data: category })}><Pencil size={14} /></button><button className="icon-button" aria-label={`Archiver ${category.name}`} onClick={() => { if (window.confirm(`Archiver « ${category.name} » ?`)) archiveCategory.mutate(category.id) }}><X size={15} /></button></>}</div>) : <EmptyState title="Aucune catégorie" copy="Créez une catégorie pour organiser vos opérations." />}</section> : loadingThemes ? <LoadingState /> : <section className="organizer-theme-grid">{themes.length ? themes.map((theme) => <article className="panel organizer-theme" key={theme.id}><div className="goal-top"><span className="goal-icon" style={{ color: theme.color, background: `${theme.color}17` }}><Sparkles size={18} /></span><div><button className="icon-button" aria-label={`Modifier ${theme.name}`} onClick={() => setEditing({ id: theme.id, data: theme })}><Pencil size={14} /></button><button className="icon-button" aria-label={`Archiver ${theme.name}`} onClick={() => { if (window.confirm(`Archiver « ${theme.name} » ?`)) archiveTheme.mutate(theme.id) }}><X size={15} /></button></div></div><h2>{theme.name}</h2><p>{theme.description || 'Suivez ensemble les opérations liées à ce projet.'}</p><div className="theme-totals"><span>Dépenses<strong>{formatMoney(theme.expensesMinor)}</strong></span><span>Revenus<strong>{formatMoney(theme.incomeMinor)}</strong></span></div>{(theme.startDate || theme.endDate) && <small className="theme-dates">{theme.startDate ? formatDate(theme.startDate) : 'Sans date de début'} – {theme.endDate ? formatDate(theme.endDate) : 'Sans date de fin'}</small>}</article>) : <section className="panel"><EmptyState title="Aucun thème pour le moment" copy="Créez un thème pour regrouper les opérations d’un voyage, d’un projet ou d’un événement." /></section>}</section>}
+    {tab === 'categories' ? (
+      loadingCategories ? <LoadingState /> : (
+        <section className="panel organizer-list">
+          {categories.length ? categories.map((category) => (
+            <div className="organizer-row" key={category.id}>
+              <span className="category-mini" style={{ backgroundColor: `${category.color}18`, color: category.color }}><Tags size={17} /></span>
+              <span className="organizer-copy">
+                <strong>{category.name}</strong>
+                <small>{category.type === 'INCOME' ? 'Revenu' : category.type === 'EXPENSE' ? 'Dépense' : 'Revenu et dépense'}{category.isBridge ? ' · Bridge' : category.isSystem ? ' · Par défaut' : ''}</small>
+              </span>
+              {!category.isSystem && <>
+                <button className="icon-button" aria-label={`Modifier ${category.name}`} onClick={() => setEditing({ id: category.id, data: category })}><Pencil size={14} /></button>
+                <button className="icon-button" aria-label={`Archiver ${category.name}`} onClick={() => { if (window.confirm(`Archiver « ${category.name} » ?`)) archiveCategory.mutate(category.id) }}><X size={15} /></button>
+              </>}
+            </div>
+          )) : <EmptyState title="Aucune catégorie" copy="Créez une catégorie pour organiser vos opérations." />}
+        </section>
+      )
+    ) : (
+      loadingThemes ? <LoadingState /> : (
+        <section className="organizer-theme-grid">
+          {themes.length ? themes.map((theme) => (
+            <article className="panel organizer-theme" key={theme.id}>
+              <div className="goal-top">
+                <span className="goal-icon" style={{ color: theme.color, background: `${theme.color}17` }}><Sparkles size={18} /></span>
+                <div>
+                  <button className="icon-button" aria-label={`Modifier ${theme.name}`} onClick={() => setEditing({ id: theme.id, data: theme })}><Pencil size={14} /></button>
+                  <button className="icon-button" aria-label={`Archiver ${theme.name}`} onClick={() => { if (window.confirm(`Archiver « ${theme.name} » ?`)) archiveTheme.mutate(theme.id) }}><X size={15} /></button>
+                </div>
+              </div>
+              <h2>{theme.name}</h2>
+              <p>{theme.description || 'Suivez ensemble les opérations liées à ce projet.'}</p>
+              <div className="theme-totals"><span>Dépenses<strong>{formatMoney(theme.expensesMinor)}</strong></span><span>Revenus<strong>{formatMoney(theme.incomeMinor)}</strong></span></div>
+              {(theme.startDate || theme.endDate) && <small className="theme-dates">{theme.startDate ? formatDate(theme.startDate) : 'Sans date de début'} – {theme.endDate ? formatDate(theme.endDate) : 'Sans date de fin'}</small>}
+            </article>
+          )) : <div className="panel"><EmptyState title="Aucun thème pour le moment" copy="Créez un thème pour regrouper les opérations liées à un projet, un voyage ou un événement." /></div>}
+        </section>
+      )
+    )}
     {(archiveCategory.error || archiveTheme.error || mutationError) && <ErrorBanner message={getErrorMessage(archiveCategory.error || archiveTheme.error || mutationError)} />}
     {(showForm || editing) && <OrganizerModal kind={tab} initial={editing?.data} onClose={() => { setShowForm(false); setEditing(null) }} onSubmit={(payload) => editing ? (tab === 'categories' ? updateCategory.mutate({ id: editing.id, payload }) : updateTheme.mutate({ id: editing.id, payload })) : tab === 'categories' ? createCategory.mutate(payload) : createTheme.mutate(payload)} busy={busy} error={mutationError ? getErrorMessage(mutationError) : ''} />}
   </>
@@ -433,9 +510,9 @@ function ExportsPage() {
   </>
 }
 
-function AnalyticsPage() {
+function AnalyticsPage({ selectedAccountId }: { selectedAccountId: string }) {
   const month = INITIAL_MONTH
-  const { data, isLoading, error } = useQuery({ queryKey: ['overview', month], queryFn: async () => (await http.get<Overview>('/analytics/overview', { params: { month } })).data })
+  const { data, isLoading, error } = useQuery({ queryKey: ['overview', month, selectedAccountId], queryFn: async () => (await http.get<Overview>('/analytics/overview', { params: { month, accountId: selectedAccountId || undefined } })).data })
   return <>
     <PageHeading eyebrow="PRENDRE DU RECUL" title="Analyses financières" subtitle="Comprenez les tendances derrière vos habitudes." />
     {error && <ErrorBanner message={getErrorMessage(error)} />}{isLoading ? <LoadingState /> : data && <><section className="metric-grid analysis-metrics">
@@ -449,19 +526,20 @@ function CurrencyConverterPage({ defaultCurrency }: { defaultCurrency: string })
   const [base, setBase] = useState(defaultCurrency)
   const [quote, setQuote] = useState(defaultCurrency === 'EUR' ? 'USD' : 'EUR')
   const { data: currencies, isLoading: currenciesLoading, error: currenciesError } = useQuery({
-    queryKey: ['frankfurter-currencies'],
-    queryFn: fetchFrankfurterCurrencies,
+    queryKey: ['open-exchange-currencies'],
+    queryFn: fetchOpenExchangeCurrencies,
     staleTime: 24 * 60 * 60 * 1000,
   })
-  const { data: conversionRate, isLoading: rateLoading, error: rateError } = useQuery({
-    queryKey: ['frankfurter-rate', base, quote],
-    queryFn: () => fetchFrankfurterRates(base, quote),
-    enabled: Boolean(base && quote && base !== quote),
+  const { data: conversionRates, isLoading: rateLoading, error: rateError } = useQuery({
+    queryKey: ['open-exchange-rates'],
+    queryFn: fetchOpenExchangeRates,
     staleTime: 60 * 60 * 1000,
   })
   const amountValue = Number(amount)
-  const rate = base === quote ? 1 : conversionRate?.rates[quote]
-  const converted = Number.isFinite(amountValue) && amount.trim() !== '' && rate !== undefined
+  const rate = base === quote ? 1 : conversionRates?.rates[quote] && conversionRates.rates[base]
+    ? conversionRates.rates[quote] / conversionRates.rates[base]
+    : undefined
+  const converted = Number.isFinite(amountValue) && amount.trim() !== '' && rate !== undefined && Number.isFinite(rate)
     ? amountValue * rate
     : null
   const formatCurrency = (value: number, currency: string) => new Intl.NumberFormat(getFormattingLocale(), {
@@ -476,7 +554,7 @@ function CurrencyConverterPage({ defaultCurrency }: { defaultCurrency: string })
   }
 
   return <>
-    <PageHeading eyebrow="TAUX DE CHANGE" title="Convertisseur de devises" subtitle="Estimez une conversion à partir des derniers taux publiés par Frankfurter." />
+    <PageHeading eyebrow="TAUX DE CHANGE" title="Convertisseur de devises" subtitle="Estimez une conversion à partir des derniers taux publiés par Open Exchange Rates." />
     {(currenciesError || rateError) && <ErrorBanner message={getErrorMessage(currenciesError || rateError)} />}
     <section className="panel converter-card">
       <div className="converter-fields">
@@ -495,13 +573,13 @@ function CurrencyConverterPage({ defaultCurrency }: { defaultCurrency: string })
           </select>
         </Field>
       </div>
-      {currenciesLoading ? <LoadingState /> : converted !== null ? <div className="converter-result">
+      {currenciesLoading || (rateLoading && base !== quote) ? <LoadingState /> : converted !== null ? <div className="converter-result">
         <span>Résultat estimé</span>
         <strong>{formatCurrency(converted, quote)}</strong>
         <p>{formatCurrency(amountValue, base)} = {formatCurrency(converted, quote)}</p>
-        {base !== quote && (rateLoading ? <small>Actualisation du taux…</small> : conversionRate && <small>Taux du {formatDate(conversionRate.date)} · 1 {base} = {new Intl.NumberFormat(getFormattingLocale(), { maximumFractionDigits: 6 }).format(rate ?? 0)} {quote}</small>)}
+        {base !== quote && (rateLoading ? <small>Actualisation du taux…</small> : conversionRates && rate !== undefined && <small>Taux du {formatDate(conversionRates.date)} · 1 {base} = {new Intl.NumberFormat(getFormattingLocale(), { maximumFractionDigits: 6 }).format(rate)} {quote}</small>)}
         {base === quote && <small>Les deux devises sont identiques.</small>}
-      </div> : <div className="converter-result"><span>Résultat</span><p>Saisissez un montant valide pour afficher la conversion.</p></div>}
+      </div> : rateError && amount.trim() !== '' && Number.isFinite(amountValue) ? <div className="converter-result"><span>Résultat</span><p>Le taux de conversion est indisponible pour le moment.</p></div> : <div className="converter-result"><span>Résultat</span><p>Saisissez un montant valide pour afficher la conversion.</p></div>}
       <p className="converter-disclaimer">Taux indicatifs de référence, susceptibles de différer des taux appliqués par votre banque.</p>
     </section>
   </>
@@ -509,8 +587,8 @@ function CurrencyConverterPage({ defaultCurrency }: { defaultCurrency: string })
 
 function SettingsPage({ user, onUpdate }: { user: AuthUser; onUpdate: (user: AuthUser) => void }) {
   const { data: currencies, isLoading: currenciesLoading, error: currenciesError } = useQuery({
-    queryKey: ['frankfurter-currencies'],
-    queryFn: fetchFrankfurterCurrencies,
+    queryKey: ['open-exchange-currencies'],
+    queryFn: fetchOpenExchangeCurrencies,
     staleTime: 24 * 60 * 60 * 1000,
   })
   const [editing, setEditing] = useState(false)
@@ -576,6 +654,7 @@ function TransactionModal({ accounts, categories = [], initial, onClose, onSubmi
   const { data: themes = [] } = useQuery({ queryKey: ['themes'], queryFn: async () => (await http.get<Theme[]>('/themes')).data })
   const today = INITIAL_TODAY
   const relevantCategories = categories.filter((category) => type !== 'TRANSFER' && (category.type === type || category.type === 'BOTH'))
+  const categoryNames = new Map(categories.map((category) => [category.id, category.name]))
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setValidation('')
     const values = new FormData(event.currentTarget); const amount = parseMoney(String(values.get('amount') ?? '')); const accountId = String(values.get('accountId') ?? '')
@@ -592,7 +671,7 @@ function TransactionModal({ accounts, categories = [], initial, onClose, onSubmi
     <Field label="Libellé"><input name="label" required maxLength={180} defaultValue={initial?.label} placeholder="Ex. Courses du week-end" /></Field>
     <div className="form-grid"><Field label="Montant (€)"><input name="amount" required inputMode="decimal" defaultValue={initial ? minorToInput(initial.amountMinor) : ''} placeholder="0,00" /></Field><Field label="Date"><input name="transactionDate" type="date" defaultValue={initial?.transactionDate ?? today} required /></Field></div>
     <Field label={type === 'TRANSFER' ? 'Compte source' : 'Compte'}><select name="accountId" required defaultValue={initial?.accountId ?? ''}><option value="" disabled>Choisir un compte</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></Field>
-    {type === 'TRANSFER' ? <Field label="Compte destinataire"><select name="transferAccountId" required defaultValue={initial?.transferAccountId ?? ''}><option value="" disabled>Choisir un compte</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></Field> : <div className="form-grid"><Field label="Catégorie"><select name="categoryId" defaultValue={initial?.categoryId ?? ''}><option value="">Sans catégorie</option>{relevantCategories.map((category) => <option value={category.id} key={category.id}>{category.name}</option>)}</select></Field><Field label="Moyen de paiement"><select name="paymentMethod" defaultValue={initial?.paymentMethod ?? 'CARD'}><option value="CARD">Carte</option><option value="TRANSFER">Virement</option><option value="CASH">Espèces</option><option value="DIRECT_DEBIT">Prélèvement</option><option value="BANK">Compte connecté</option></select></Field></div>}
+    {type === 'TRANSFER' ? <Field label="Compte destinataire"><select name="transferAccountId" required defaultValue={initial?.transferAccountId ?? ''}><option value="" disabled>Choisir un compte</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></Field> : <div className="form-grid"><Field label="Catégorie"><select name="categoryId" defaultValue={initial?.categoryId ?? ''}><option value="">Sans catégorie</option>{relevantCategories.map((category) => <option value={category.id} key={category.id}>{category.parentId && categoryNames.has(category.parentId) ? `${categoryNames.get(category.parentId)} › ${category.name}` : category.name}</option>)}</select></Field><Field label="Moyen de paiement"><select name="paymentMethod" defaultValue={initial?.paymentMethod ?? 'CARD'}><option value="CARD">Carte</option><option value="TRANSFER">Virement</option><option value="CASH">Espèces</option><option value="DIRECT_DEBIT">Prélèvement</option><option value="BANK">Compte connecté</option></select></Field></div>}
     {type !== 'TRANSFER' && <Field label="Description"><input name="description" defaultValue={initial?.description ?? ''} maxLength={2000} /></Field>}
     {type !== 'TRANSFER' && themes.length > 0 && <Field label="Thèmes (facultatif, Ctrl/Cmd pour en sélectionner plusieurs)"><select name="themeIds" multiple size={Math.min(themes.length, 4)} defaultValue={initial?.themeIds ?? []}>{themes.map((theme) => <option value={theme.id} key={theme.id}>{theme.name}</option>)}</select></Field>}
     {!accounts.length && <div className="notice-error">Aucun compte disponible. Créez un compte avant d’ajouter une opération.</div>}{(validation || error) && <div className="notice-error">{validation || error}</div>}<div className="modal-actions"><button type="button" className="button button-outline" onClick={onClose}>Annuler</button><button className="button button-primary" disabled={busy || !accounts.length}>{busy ? 'Enregistrement…' : initial ? 'Enregistrer les modifications' : 'Enregistrer'}<Check size={16} /></button></div>
@@ -603,8 +682,8 @@ function AccountModal({ initial, defaultCurrency, onClose, onSubmit, busy, error
   const [validation, setValidation] = useState('')
   const [currency, setCurrency] = useState(initial?.currency ?? defaultCurrency)
   const { data: currencies, isLoading: currenciesLoading, error: currenciesError } = useQuery({
-    queryKey: ['frankfurter-currencies'],
-    queryFn: fetchFrankfurterCurrencies,
+    queryKey: ['open-exchange-currencies'],
+    queryFn: fetchOpenExchangeCurrencies,
     staleTime: 24 * 60 * 60 * 1000,
   })
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -613,7 +692,7 @@ function AccountModal({ initial, defaultCurrency, onClose, onSubmit, busy, error
     onSubmit({ name: values.get('name'), type: values.get('type'), bankName: values.get('bankName'), currency: values.get('currency'), initialBalanceMinor: initial, color: '#2479E8' })
   }
   const currencyOptions = currencies ?? {}
-  return <Modal title={initial ? 'Modifier le compte' : 'Ajouter un compte'} subtitle="Modifiez les informations de votre compte." onClose={onClose}><form className="modal-form" onSubmit={submit}><Field label="Nom du compte"><input name="name" required maxLength={100} defaultValue={initial?.name} placeholder="Ex. Compte courant" /></Field><div className="form-grid"><Field label="Type de compte"><select name="type" defaultValue={initial?.type ?? 'CURRENT'}><option value="CURRENT">Compte courant</option><option value="SAVINGS">Épargne</option><option value="CASH">Espèces</option><option value="INVESTMENT">Investissement</option></select></Field><Field label="Banque (facultatif)"><input name="bankName" maxLength={100} defaultValue={initial?.bankName ?? ''} placeholder="Ex. Crédit Agricole" /></Field></div><Field label="Devise du compte"><select name="currency" value={currency} disabled={Boolean(initial) || currenciesLoading || !currencies} onChange={(event) => setCurrency(event.target.value)}><option value={currency}>{currency} · {currencyOptions[currency] ?? currency}</option>{!initial && Object.entries(currencyOptions).filter(([code]) => code !== currency).map(([code, name]) => <option value={code} key={code}>{code} · {name}</option>)}</select></Field><Field label={`Solde initial (${currency})`}><input name="initialBalance" inputMode="decimal" defaultValue={initial ? minorToInput(initial.initialBalanceMinor) : '0'} placeholder="0,00" /></Field>{currenciesError && <div className="notice-error">{getErrorMessage(currenciesError)}</div>}{(validation || error) && <div className="notice-error">{validation || error}</div>}<ModalActions onClose={onClose} busy={busy} label={initial ? 'Enregistrer les modifications' : 'Créer le compte'} /></form></Modal>
+  return <Modal title={initial ? 'Modifier le compte' : 'Ajouter un compte'} subtitle="Modifiez les informations de votre compte." onClose={onClose}><form className="modal-form" onSubmit={submit}><Field label="Nom du compte"><input name="name" required maxLength={100} defaultValue={initial?.name} placeholder="Ex. Compte courant" /></Field><div className="form-grid"><Field label="Type de compte"><select name="type" defaultValue={initial?.type ?? 'CURRENT'}><option value="CURRENT">Compte courant</option><option value="SAVINGS">Épargne</option><option value="CASH">Espèces</option><option value="INVESTMENT">Investissement</option></select></Field><Field label="Banque (facultatif)"><input name="bankName" maxLength={100} defaultValue={initial?.bankName ?? ''} placeholder="Ex. Crédit Agricole" /></Field></div><Field label="Devise du compte"><select name="currency" value={currency} disabled={Boolean(initial) || currenciesLoading || !currencies} onChange={(event) => setCurrency(event.target.value)}><option value={currency}>{currency} · {currencyOptions[currency] ?? currency}</option>{!initial && Object.entries(currencyOptions).filter(([code]) => code !== currency).map(([code, name]) => <option value={code} key={code}>{code} · {name}</option>)}</select></Field>{initial?.isBridge ? <p className="page-note">Solde initial nul. Le solde évolue avec les opérations et mouvements comptabilisés sur ce compte.</p> : <Field label={`Solde initial (${currency})`}><input name="initialBalance" inputMode="decimal" defaultValue={initial ? minorToInput(initial.initialBalanceMinor) : '0'} placeholder="0,00" /></Field>}{currenciesError && <div className="notice-error">{getErrorMessage(currenciesError)}</div>}{(validation || error) && <div className="notice-error">{validation || error}</div>}<ModalActions onClose={onClose} busy={busy} label={initial ? 'Enregistrer les modifications' : 'Créer le compte'} /></form></Modal>
 }
 
 function BudgetModal({ initial, accounts, categories, onClose, onSubmit, busy, error }: { initial?: Budget; accounts: Account[]; categories: Category[]; onClose: () => void; onSubmit: (payload: Record<string, unknown>) => void; busy: boolean; error: string }) {

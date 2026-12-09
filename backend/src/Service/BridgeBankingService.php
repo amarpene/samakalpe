@@ -14,6 +14,10 @@ final class BridgeBankingService
 {
     private const API_BASE = 'https://api.bridgeapi.io';
     private const API_VERSION = '2025-01-15';
+    private const BRIDGE_CATEGORY_COLORS = [
+        '#2563EB', '#059669', '#D97706', '#7C3AED', '#DB2777', '#0891B2',
+        '#65A30D', '#DC2626', '#4F46E5', '#0D9488', '#C2410C', '#9333EA',
+    ];
 
     public function __construct(
         private readonly HttpClientInterface $httpClient,
@@ -50,68 +54,88 @@ final class BridgeBankingService
     }
 
     /**
-     * @return array{accountCount: int, transactionCount: int}
+     * @return list<array{accountId: string, name: string, type: string, currency: string, bridgeBalanceMinor: int, identifier: ?string}>
      */
-    public function synchronize(User $user): array
+    public function availableAccounts(User $user): array
     {
-        $bridgeUserUuid = $this->connection->fetchOne(
-            'SELECT bridge_user_uuid FROM bridge_users WHERE user_id = :user',
-            ['user' => $user->getId()],
-        );
-        if (!is_string($bridgeUserUuid) || $bridgeUserUuid === '') {
-            throw new BridgeApiException('Connectez d’abord une banque avec Bridge.', 409);
+        $accounts = $this->getEnabledAccounts($this->accessTokenFor($user));
+
+        return array_map(function (array $account): array {
+            $name = trim((string) ($account['name'] ?? ''));
+
+            return [
+                'accountId' => $account['id'],
+                'name' => $name !== '' ? $name : 'Compte bancaire',
+                'type' => $this->accountType((string) ($account['type'] ?? '')),
+                'currency' => $this->currencyCode($account['currency_code'] ?? null),
+                'bridgeBalanceMinor' => $this->toMinor($account['balance'] ?? null),
+                'identifier' => $this->maskIdentifier($account['iban'] ?? null),
+            ];
+        }, $accounts);
+    }
+
+    /**
+     * @return array{accountCount: int, transactionCount: int, categoryWarning: ?string}
+     */
+    public function synchronizeAccount(User $user, string $selectedAccountId): array
+    {
+        $selectedAccountId = $this->remoteId($selectedAccountId, 'compte');
+        $accessToken = $this->accessTokenFor($user);
+        $accounts = $this->getEnabledAccounts($accessToken);
+        $selectedAccount = null;
+        foreach ($accounts as $account) {
+            if ($account['id'] === $selectedAccountId) {
+                $selectedAccount = $account;
+                break;
+            }
+        }
+        if ($selectedAccount === null) {
+            throw new BridgeApiException('Le compte choisi n’est pas accessible dans Bridge.', 422);
         }
 
-        $accessToken = $this->createAccessToken($bridgeUserUuid);
-        $accounts = $this->getResources('/v3/aggregation/accounts?limit=500', $accessToken, '/v3/aggregation/accounts');
+        $categoryLanguage = str_starts_with($user->getLocale(), 'fr') ? 'fr' : 'en';
+        $categoryWarning = null;
+        try {
+            $bridgeCategories = $this->flattenBridgeCategories(
+                $this->getResources('/v3/aggregation/categories', null, '/v3/aggregation/categories', $categoryLanguage),
+            );
+        } catch (BridgeApiException $error) {
+            if ($error->statusCode !== 501) {
+                throw $error;
+            }
+            $bridgeCategories = [];
+            $categoryWarning = 'Bridge n’a pas activé la récupération des catégories pour cette intégration. Les opérations ont été importées sans catégorie Bridge ; vous pouvez les classer manuellement.';
+        }
         $transactions = $this->getResources('/v3/aggregation/transactions?limit=500', $accessToken, '/v3/aggregation/transactions');
 
-        return $this->connection->transactional(function () use ($user, $accounts, $transactions): array {
+        return $this->connection->transactional(function () use ($user, $selectedAccount, $selectedAccountId, $bridgeCategories, $categoryWarning, $transactions): array {
             $userId = $user->getId();
-            $accountMap = [];
-            $syncableAccounts = [];
+            $bridgeCategoryMap = $this->syncBridgeCategories($userId, $bridgeCategories);
+            $currency = $this->currencyCode($selectedAccount['currency_code'] ?? null);
+            $localAccountId = $this->connection->fetchOne(
+                'SELECT account_id FROM bridge_accounts WHERE user_id = :user AND bridge_account_id = :remote',
+                ['user' => $userId, 'remote' => $selectedAccountId],
+            );
 
-            foreach ($accounts as $account) {
-                if (!is_array($account)) {
-                    throw new BridgeApiException('Bridge a renvoyé un compte bancaire invalide.');
-                }
-
-                $remoteId = $this->remoteId($account['id'] ?? null, 'compte');
-                if (($account['data_access'] ?? 'enabled') === 'disabled') {
-                    continue;
-                }
-                $currency = $this->currencyCode($account['currency_code'] ?? null);
-                $localAccountId = $this->connection->fetchOne(
-                    'SELECT account_id FROM bridge_accounts WHERE user_id = :user AND bridge_account_id = :remote',
-                    ['user' => $userId, 'remote' => $remoteId],
-                );
-
-                if (!is_string($localAccountId)) {
-                    $localAccountId = Uuid::v7()->toRfc4122();
-                    $name = trim((string) ($account['name'] ?? ''));
-                    $this->connection->insert('accounts', [
-                        'id' => $localAccountId,
-                        'user_id' => $userId,
-                        'name' => mb_substr($name !== '' ? $name : 'Compte bancaire', 0, 100),
-                        'type' => $this->accountType((string) ($account['type'] ?? '')),
-                        'bank_name' => 'Compte connecté',
-                        'initial_balance_minor' => 0,
-                        'currency' => $currency,
-                        'color' => '#292B65',
-                    ]);
-                    $this->connection->insert('bridge_accounts', [
-                        'user_id' => $userId,
-                        'bridge_account_id' => $remoteId,
-                        'bridge_item_id' => $this->remoteId($account['item_id'] ?? null, 'connexion'),
-                        'account_id' => $localAccountId,
-                    ]);
-                }
-
-                $accountMap[$remoteId] = $localAccountId;
-                $syncableAccounts[$remoteId] = [
-                    'account' => $localAccountId,
-                    'balanceMinor' => $this->toMinor($account['balance'] ?? null),
-                ];
+            if (!is_string($localAccountId)) {
+                $localAccountId = Uuid::v7()->toRfc4122();
+                $name = trim((string) ($selectedAccount['name'] ?? ''));
+                $this->connection->insert('accounts', [
+                    'id' => $localAccountId,
+                    'user_id' => $userId,
+                    'name' => mb_substr($name !== '' ? $name : 'Compte bancaire', 0, 100),
+                    'type' => $this->accountType((string) ($selectedAccount['type'] ?? '')),
+                    'bank_name' => 'Compte connecté',
+                    'initial_balance_minor' => 0,
+                    'currency' => $currency,
+                    'color' => '#292B65',
+                ]);
+                $this->connection->insert('bridge_accounts', [
+                    'user_id' => $userId,
+                    'bridge_account_id' => $selectedAccountId,
+                    'bridge_item_id' => $this->remoteId($selectedAccount['item_id'] ?? null, 'connexion'),
+                    'account_id' => $localAccountId,
+                ]);
             }
 
             $importedTransactions = 0;
@@ -120,12 +144,11 @@ final class BridgeBankingService
                     throw new BridgeApiException('Bridge a renvoyé une opération bancaire invalide.');
                 }
 
-                $transactionId = $this->remoteId($transaction['id'] ?? null, 'opération');
                 $remoteAccountId = $this->remoteId($transaction['account_id'] ?? null, 'compte');
-                $localAccountId = $accountMap[$remoteAccountId] ?? null;
-                if ($localAccountId === null) {
+                if ($remoteAccountId !== $selectedAccountId) {
                     continue;
                 }
+                $transactionId = $this->remoteId($transaction['id'] ?? null, 'opération');
 
                 $amount = $transaction['amount'] ?? null;
                 if (!is_numeric($amount)) {
@@ -142,6 +165,12 @@ final class BridgeBankingService
                 }
                 $currency = $this->currencyCode($transaction['currency_code'] ?? null);
                 $type = (float) $amount < 0 ? 'EXPENSE' : 'INCOME';
+                $bridgeCategoryId = null;
+                $categoryId = null;
+                if (isset($transaction['category_id'])) {
+                    $bridgeCategoryId = $this->remoteId($transaction['category_id'], 'catégorie');
+                    $categoryId = $bridgeCategoryMap[$bridgeCategoryId] ?? null;
+                }
                 $label = trim((string) ($transaction['clean_description'] ?? ''));
                 if ($label === '') {
                     $label = trim((string) ($transaction['provider_description'] ?? ''));
@@ -153,13 +182,17 @@ final class BridgeBankingService
 
                 $this->connection->executeStatement(
                     'INSERT INTO financial_transactions
-                        (id, user_id, account_id, type, label, amount_minor, currency, transaction_date,
-                         description, payment_method, bridge_transaction_id, deleted_at)
+                        (id, user_id, account_id, category_id, bridge_category_id, category_is_manual,
+                         type, label, amount_minor, currency, transaction_date, description, payment_method,
+                         bridge_transaction_id, deleted_at)
                      VALUES
-                        (:id, :user, :account, :type, :label, :amount, :currency, :date,
-                         :description, :paymentMethod, :bridgeId, :deletedAt)
+                        (:id, :user, :account, :category, :bridgeCategory, FALSE, :type, :label, :amount,
+                         :currency, :date, :description, :paymentMethod, :bridgeId, :deletedAt)
                      ON CONFLICT (user_id, bridge_transaction_id) DO UPDATE SET
                         account_id = EXCLUDED.account_id,
+                        category_id = CASE WHEN financial_transactions.category_is_manual
+                            THEN financial_transactions.category_id ELSE EXCLUDED.category_id END,
+                        bridge_category_id = EXCLUDED.bridge_category_id,
                         type = EXCLUDED.type,
                         label = EXCLUDED.label,
                         amount_minor = EXCLUDED.amount_minor,
@@ -174,6 +207,8 @@ final class BridgeBankingService
                         'id' => Uuid::v7()->toRfc4122(),
                         'user' => $userId,
                         'account' => $localAccountId,
+                        'category' => $categoryId,
+                        'bridgeCategory' => $bridgeCategoryId,
                         'type' => $type,
                         'label' => mb_substr($label, 0, 180),
                         'amount' => $amountMinor,
@@ -188,21 +223,169 @@ final class BridgeBankingService
                 ++$importedTransactions;
             }
 
-            foreach ($syncableAccounts as $account) {
-                $importedNet = (int) $this->connection->fetchOne(
-                    'SELECT COALESCE(SUM(CASE WHEN type = \'INCOME\' THEN amount_minor ELSE -amount_minor END), 0)
-                     FROM financial_transactions
-                     WHERE user_id = :user AND account_id = :account
-                       AND bridge_transaction_id IS NOT NULL AND deleted_at IS NULL',
-                    ['user' => $userId, 'account' => $account['account']],
-                );
-                $this->connection->update('accounts', [
-                    'initial_balance_minor' => $account['balanceMinor'] - $importedNet,
-                ], ['id' => $account['account'], 'user_id' => $userId]);
-            }
+            $this->connection->update('accounts', [
+                'initial_balance_minor' => 0,
+            ], ['id' => $localAccountId, 'user_id' => $userId]);
 
-            return ['accountCount' => count($syncableAccounts), 'transactionCount' => $importedTransactions];
+            return ['accountCount' => 1, 'transactionCount' => $importedTransactions, 'categoryWarning' => $categoryWarning];
         });
+    }
+
+    private function accessTokenFor(User $user): string
+    {
+        $bridgeUserUuid = $this->connection->fetchOne(
+            'SELECT bridge_user_uuid FROM bridge_users WHERE user_id = :user',
+            ['user' => $user->getId()],
+        );
+        if (!is_string($bridgeUserUuid) || $bridgeUserUuid === '') {
+            throw new BridgeApiException('Connectez d’abord une banque avec Bridge.', 409);
+        }
+
+        return $this->createAccessToken($bridgeUserUuid);
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function getEnabledAccounts(string $accessToken): array
+    {
+        $accounts = $this->getResources('/v3/aggregation/accounts?limit=500', $accessToken, '/v3/aggregation/accounts');
+        $enabledAccounts = [];
+
+        foreach ($accounts as $account) {
+            if (!is_array($account)) {
+                throw new BridgeApiException('Bridge a renvoyé un compte bancaire invalide.');
+            }
+            $account['id'] = $this->remoteId($account['id'] ?? null, 'compte');
+            $dataAccess = $account['data_access'] ?? null;
+            if (!is_string($dataAccess)) {
+                throw new BridgeApiException('Bridge n’a pas précisé l’autorisation d’accès à un compte.');
+            }
+            $dataAccess = strtolower($dataAccess);
+            if ($dataAccess === 'disabled') {
+                continue;
+            }
+            if ($dataAccess !== 'enabled') {
+                throw new BridgeApiException('Bridge a renvoyé un statut d’accès à un compte invalide.');
+            }
+            $enabledAccounts[] = $account;
+        }
+
+        return $enabledAccounts;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $resources
+     * @return list<array{id: string, name: string, parentId: ?string}>
+     */
+    private function flattenBridgeCategories(array $resources): array
+    {
+        $categories = [];
+        $seen = [];
+
+        foreach ($resources as $parent) {
+            if (!is_array($parent)) {
+                throw new BridgeApiException('Bridge a renvoyé une catégorie invalide.');
+            }
+            $parentId = $this->remoteId($parent['id'] ?? null, 'catégorie');
+            $parentName = trim((string) ($parent['name'] ?? ''));
+            if ($parentName === '' || !is_array($parent['categories'] ?? [])) {
+                throw new BridgeApiException('Bridge a renvoyé une catégorie invalide.');
+            }
+            $this->appendBridgeCategory($categories, $seen, $parentId, $parentName, null);
+
+            foreach ($parent['categories'] ?? [] as $child) {
+                if (!is_array($child)) {
+                    throw new BridgeApiException('Bridge a renvoyé une sous-catégorie invalide.');
+                }
+                $childId = $this->remoteId($child['id'] ?? null, 'catégorie');
+                $childName = trim((string) ($child['name'] ?? ''));
+                if ($childName === '') {
+                    throw new BridgeApiException('Bridge a renvoyé une sous-catégorie invalide.');
+                }
+                $this->appendBridgeCategory($categories, $seen, $childId, $childName, $parentId);
+            }
+        }
+
+        return $categories;
+    }
+
+    /**
+     * @param list<array{id: string, name: string, parentId: ?string}> $categories
+     * @param array<string, true> $seen
+     */
+    private function appendBridgeCategory(array &$categories, array &$seen, string $id, string $name, ?string $parentId): void
+    {
+        if (isset($seen[$id])) {
+            throw new BridgeApiException('Bridge a renvoyé des identifiants de catégories en double.');
+        }
+        $seen[$id] = true;
+        $categories[] = ['id' => $id, 'name' => mb_substr($name, 0, 100), 'parentId' => $parentId];
+    }
+
+    /**
+     * @param list<array{id: string, name: string, parentId: ?string}> $bridgeCategories
+     * @return array<string, string>
+     */
+    private function syncBridgeCategories(string $userId, array $bridgeCategories): array
+    {
+        $localIds = [];
+        foreach ($bridgeCategories as $category) {
+            $parentId = $category['parentId'] === null ? null : ($localIds[$category['parentId']] ?? null);
+            if ($category['parentId'] !== null && $parentId === null) {
+                throw new BridgeApiException('Bridge a renvoyé une hiérarchie de catégories invalide.');
+            }
+            $localId = $this->connection->fetchOne(
+                'SELECT id FROM categories WHERE user_id = :user AND bridge_category_id = :bridgeCategory',
+                ['user' => $userId, 'bridgeCategory' => $category['id']],
+            );
+            $values = [
+                'parent_id' => $parentId,
+                'name' => $category['name'],
+                'type' => 'BOTH',
+                'color' => $this->bridgeCategoryColor($category['id']),
+                'icon' => 'tag',
+                'is_system' => true,
+                'is_active' => true,
+            ];
+            if (is_string($localId)) {
+                $this->connection->update('categories', $values, ['id' => $localId, 'user_id' => $userId]);
+            } else {
+                $localId = Uuid::v7()->toRfc4122();
+                $this->connection->insert('categories', [
+                    'id' => $localId,
+                    'user_id' => $userId,
+                    'bridge_category_id' => $category['id'],
+                    ...$values,
+                ]);
+            }
+            $localIds[$category['id']] = $localId;
+        }
+
+        return $localIds;
+    }
+
+    private function bridgeCategoryColor(string $categoryId): string
+    {
+        $index = hexdec(substr(hash('sha256', $categoryId), 0, 8)) % count(self::BRIDGE_CATEGORY_COLORS);
+
+        return self::BRIDGE_CATEGORY_COLORS[$index];
+    }
+
+    private function maskIdentifier(mixed $value): ?string
+    {
+        if (!is_string($value) || trim($value) === '') {
+            return null;
+        }
+
+        $identifier = preg_replace('/\s+/', '', $value);
+        if (!is_string($identifier)) {
+            return null;
+        }
+
+        return strlen($identifier) > 7
+            ? substr($identifier, 0, 4).' •••• '.substr($identifier, -3)
+            : '•••• '.substr($identifier, -3);
     }
 
     private function getOrCreateBridgeUser(User $user): string
@@ -247,7 +430,7 @@ final class BridgeBankingService
     /**
      * @return list<array<string, mixed>>
      */
-    private function getResources(string $firstPath, string $accessToken, string $expectedPath): array
+    private function getResources(string $firstPath, ?string $accessToken, string $expectedPath, ?string $acceptLanguage = null): array
     {
         $resources = [];
         $path = $firstPath;
@@ -256,7 +439,7 @@ final class BridgeBankingService
             if (++$pages > 100) {
                 throw new BridgeApiException('La synchronisation Bridge contient trop de pages.');
             }
-            $response = $this->request('GET', $path, null, $accessToken);
+            $response = $this->request('GET', $path, null, $accessToken, $acceptLanguage);
             $pageResources = $response['resources'] ?? null;
             if (!is_array($pageResources)) {
                 throw new BridgeApiException('Bridge a renvoyé une liste bancaire invalide.');
@@ -280,7 +463,7 @@ final class BridgeBankingService
      * @param array<string, mixed>|null $body
      * @return array<string, mixed>
      */
-    private function request(string $method, string $path, ?array $body = null, ?string $accessToken = null): array
+    private function request(string $method, string $path, ?array $body = null, ?string $accessToken = null, ?string $acceptLanguage = null): array
     {
         if ($this->clientId === '' || $this->clientSecret === '') {
             throw new BridgeApiException('La connexion bancaire Bridge n’est pas configurée. Renseignez BRIDGE_CLIENT_ID et BRIDGE_CLIENT_SECRET.', 503);
@@ -294,6 +477,9 @@ final class BridgeBankingService
         ];
         if ($accessToken !== null) {
             $headers['Authorization'] = 'Bearer '.$accessToken;
+        }
+        if ($acceptLanguage !== null) {
+            $headers['Accept-Language'] = $acceptLanguage;
         }
 
         $options = [
@@ -314,6 +500,9 @@ final class BridgeBankingService
         }
 
         if ($statusCode < 200 || $statusCode >= 300) {
+            if (str_starts_with($path, '/v3/aggregation/categories') && in_array($statusCode, [403, 404], true)) {
+                throw new BridgeApiException('La récupération des catégories Bridge est refusée. Demandez à Bridge d’activer cette fonctionnalité pour votre intégration.', 501);
+            }
             throw new BridgeApiException(
                 'Bridge a refusé la demande (HTTP '.$statusCode.'). Vérifiez les identifiants de l’intégration ou réessayez plus tard.',
                 $statusCode === 429 ? 429 : 502,
