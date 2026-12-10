@@ -154,6 +154,7 @@ export interface Overview {
   month: string
   currency: string
   balanceMinor: number
+  openingBalanceMinor: number
   incomeMinor: number
   expensesMinor: number
   savingsRate: number | null

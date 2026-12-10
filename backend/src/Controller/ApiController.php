@@ -406,6 +406,16 @@ final class ApiController extends AbstractController
             $conditions[] = 't.label ILIKE :search';
             $parameters['search'] = '%'.str_replace(['%', '_'], ['\\%', '\\_'], $search).'%';
         }
+        foreach (['dateFrom' => '>=', 'dateTo' => '<='] as $key => $operator) {
+            $value = (string) $request->query->get($key, '');
+            if ($value !== '') {
+                if (!$this->isValidDate($value)) {
+                    return $this->json(['error' => 'La période demandée est invalide.'], 400);
+                }
+                $conditions[] = 't.transaction_date '.$operator.' :'.$key;
+                $parameters[$key] = $value;
+            }
+        }
         $limit = max(1, min(1000, $request->query->getInt('limit', 200)));
 
         $transactions = $this->connection->fetchAllAssociative(
@@ -516,7 +526,6 @@ final class ApiController extends AbstractController
             'Une opération a été enregistrée dans samakalpè',
             'Une nouvelle opération a été ajoutée à votre espace financier.',
         );
-        $this->emailNotifications->notifyBudgetThresholds($userId, $id);
 
         return $this->json(['id' => $id], JsonResponse::HTTP_CREATED);
     }
@@ -681,6 +690,33 @@ final class ApiController extends AbstractController
              WHERE a.user_id = :user AND a.archived_at IS NULL'.($accountId === null ? '' : ' AND a.id = :accountId'),
             ['user' => $userId] + $accountParameters,
         );
+        $openingBalance = $this->connection->fetchOne(
+            'SELECT COALESCE(SUM(a.initial_balance_minor + COALESCE(t.balance_change, 0)), 0)
+             FROM accounts a
+             LEFT JOIN (
+               SELECT movements.account_id, SUM(movements.balance_change) AS balance_change
+               FROM (
+                   SELECT account_id, SUM(CASE WHEN type = \'INCOME\' THEN amount_minor WHEN type IN (\'EXPENSE\', \'TRANSFER\') THEN -amount_minor ELSE 0 END) AS balance_change
+                   FROM financial_transactions
+                   WHERE user_id = :user AND deleted_at IS NULL AND transaction_date < :start
+                   GROUP BY account_id
+                   UNION ALL
+                   SELECT transfer_account_id AS account_id, SUM(amount_minor) AS balance_change
+                   FROM financial_transactions
+                   WHERE user_id = :user AND type = \'TRANSFER\' AND deleted_at IS NULL AND transaction_date < :start
+                   GROUP BY transfer_account_id
+                   UNION ALL
+                   SELECT c.account_id, -SUM(c.amount_minor) AS balance_change
+                   FROM savings_goal_contributions c
+                   JOIN savings_goals g ON g.id = c.savings_goal_id
+                   WHERE g.user_id = :user AND c.account_id IS NOT NULL AND c.contribution_date < :start
+                   GROUP BY c.account_id
+               ) movements
+               GROUP BY movements.account_id
+             ) t ON t.account_id = a.id
+             WHERE a.user_id = :user AND a.archived_at IS NULL'.($accountId === null ? '' : ' AND a.id = :accountId'),
+            ['user' => $userId, 'start' => $start] + $accountParameters,
+        );
         $cashFlow = $this->cashFlow($userId, $month, $accountId);
         $categories = $this->connection->fetchAllAssociative(
             'SELECT COALESCE(c.name, \'Sans catégorie\') AS name, SUM(t.amount_minor) AS amount_minor, COALESCE(c.color, \'#94A3B8\') AS color
@@ -708,6 +744,7 @@ final class ApiController extends AbstractController
             'month' => $month,
             'currency' => 'EUR',
             'balanceMinor' => (int) $balance,
+            'openingBalanceMinor' => (int) $openingBalance,
             'incomeMinor' => $income,
             'expensesMinor' => $expenses,
             'savingsRate' => $income === 0 ? null : round((($income - $expenses) / $income) * 100, 1),
@@ -926,7 +963,7 @@ final class ApiController extends AbstractController
         try {
             $delta = $type === 'WITHDRAWAL' ? -$amount : $amount;
             $goal = $this->connection->fetchAssociative(
-                'SELECT id, name, target_amount_minor, saved_amount_minor
+                'SELECT id
                  FROM savings_goals WHERE id = :id AND user_id = :user FOR UPDATE',
                 ['id' => $id, 'user' => $userId],
             );
@@ -977,16 +1014,6 @@ final class ApiController extends AbstractController
             throw $exception;
         }
 
-        $target = (int) $goal['target_amount_minor'];
-        if ((int) $goal['saved_amount_minor'] < $target && (int) $updated['saved_amount_minor'] >= $target) {
-            $this->emailNotifications->notify(
-                $userId,
-                sprintf('goal-achieved:%s:%d', $id, $target),
-                'Un objectif d’épargne samakalpè est atteint',
-                sprintf('Félicitations, votre objectif « %s » a atteint son montant cible.', $goal['name']),
-            );
-        }
-
         return $this->json(['id' => $contributionId], 201);
     }
 
@@ -1031,7 +1058,7 @@ final class ApiController extends AbstractController
         $this->connection->beginTransaction();
         try {
             $goal = $this->connection->fetchAssociative(
-                'SELECT id, name, target_amount_minor, saved_amount_minor
+                'SELECT id, saved_amount_minor
                  FROM savings_goals WHERE id = :id AND user_id = :user FOR UPDATE',
                 ['id' => $id, 'user' => $userId],
             );
@@ -1089,15 +1116,6 @@ final class ApiController extends AbstractController
                 $this->connection->rollBack();
             }
             throw $exception;
-        }
-
-        if ((int) $goal['saved_amount_minor'] < (int) $goal['target_amount_minor'] && $savedAmount >= (int) $goal['target_amount_minor']) {
-            $this->emailNotifications->notify(
-                $userId,
-                sprintf('goal-achieved:%s:%d', $id, $goal['target_amount_minor']),
-                'Un objectif d’épargne samakalpè est atteint',
-                sprintf('Félicitations, votre objectif « %s » a atteint son montant cible.', $goal['name']),
-            );
         }
 
         return $this->json(['message' => 'Mouvement mis à jour.']);

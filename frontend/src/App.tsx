@@ -104,7 +104,7 @@ function Samakalpe() {
     <Route path="/goals" element={<GoalsPage />} />
     <Route path="/analytics" element={<AnalyticsPage selectedAccountId={activeAccountId} />} />
     <Route path="/categories" element={<OrganizerPage />} />
-    <Route path="/exports" element={<ExportsPage />} />
+    <Route path="/exports" element={<ExportsPage user={user} accounts={accounts ?? []} selectedAccountId={activeAccountId} />} />
     <Route path="/settings" element={<SettingsPage user={user} onUpdate={setUser} />} />
     <Route path="*" element={<Navigate to="/" replace />} />
   </Routes></AppShell>
@@ -479,26 +479,122 @@ function OrganizerPage() {
   </>
 }
 
-function ExportsPage() {
+function ExportsPage({ user, accounts, selectedAccountId }: { user: AuthUser; accounts: Account[]; selectedAccountId: string }) {
   const [requestError, setRequestError] = useState('')
-  async function download(path: string, filename: string) {
-    setRequestError('')
-    try {
-      const { data } = await http.get<Blob>(path, { responseType: 'blob' })
-      const url = URL.createObjectURL(data); const link = document.createElement('a')
-      link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    } catch (error) { setRequestError(getErrorMessage(error)) }
-  }
   async function downloadPdf() {
     setRequestError('')
     try {
-      const { data: transactions } = await http.get<Transaction[]>('/transactions', { params: { limit: 1000 } })
+      const logoResponse = await fetch('/logo-samakalpe.png')
+      if (!logoResponse.ok) throw new Error('Le logo Samakalpè n’a pas pu être chargé.')
+      const logo = await blobToDataUrl(await logoResponse.blob())
+      const exportAccountId = selectedAccountId || (accounts.length === 1 ? accounts[0]?.id ?? '' : '')
+      if (!exportAccountId) {
+        throw new Error('Sélectionnez un compte avant d’exporter le relevé.')
+      }
+      const account = accounts.find((item) => item.id === exportAccountId)
+      const [{ data }, { data: transactions }] = await Promise.all([
+        http.get<Overview>('/analytics/overview', {
+          params: { month: INITIAL_MONTH, accountId: exportAccountId },
+        }),
+        http.get<Transaction[]>('/transactions', {
+          params: {
+            limit: 1000,
+            dateFrom: FIRST_OF_MONTH,
+            dateTo: LAST_OF_MONTH,
+            accountId: exportAccountId,
+          },
+        }),
+      ])
       const [{ jsPDF }, { default: autoTable }] = await Promise.all([import('jspdf'), import('jspdf-autotable')])
-      const doc = new jsPDF()
-      doc.setFontSize(18); doc.text('samakalpè — rapport des transactions', 14, 18)
-      doc.setFontSize(10); doc.text(`Généré le ${formatDate(new Date())}`, 14, 25)
-      autoTable(doc, { startY: 32, head: [['Date', 'Libellé', 'Type', 'Compte', 'Montant']], body: transactions.map((item) => [formatDate(item.transactionDate), item.label, item.type === 'INCOME' ? 'Revenu' : item.type === 'EXPENSE' ? 'Dépense' : 'Virement', item.accountName, formatMoney(item.amountMinor, item.currency)]), styles: { fontSize: 8 } })
+      const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
+      doc.setProperties({ title: `Relévé de compte — ${INITIAL_MONTH}` })
+      doc.setFont('helvetica')
+      doc.addImage(logo, 'PNG', 14, 10, 55, 28)
+      doc.setFontSize(18)
+      doc.text('RELEVÉ DE COMPTE', 148.5, 18, { align: 'center' })
+      doc.setFontSize(10)
+      doc.text(`Du ${formatDate(FIRST_OF_MONTH)} au ${formatDate(LAST_OF_MONTH)}`, 148.5, 25, { align: 'center' })
+      doc.setFontSize(8)
+      doc.setFont('helvetica', 'bold')
+      doc.text('TITULAIRE', 283, 11, { align: 'right' })
+      doc.setFont('helvetica', 'normal')
+      doc.text(`${user.firstName} ${user.lastName}`, 283, 18, { align: 'right' })
+      doc.text(user.email, 283, 24, { align: 'right' })
+      doc.text(`Réf. client : ${user.id}`, 283, 30, { align: 'right' })
+
+      doc.setFillColor(245, 247, 250)
+      doc.setDrawColor(214, 222, 230)
+      doc.roundedRect(14, 43, 269, 25, 2, 2, 'FD')
+      doc.setFontSize(8)
+      doc.setFont('helvetica', 'bold')
+      doc.text('COMPTE', 20, 51)
+      doc.setFont('helvetica', 'normal')
+      doc.text(account ? account.name : 'Tous les comptes', 20, 58)
+      doc.text(account ? `${accountType(account.type)} · ${account.currency}` : `Vue consolidée · ${user.currency}`, 20, 64)
+      doc.setFont('helvetica', 'bold')
+      doc.text('RÉFÉRENCE', 148, 51)
+      doc.setFont('helvetica', 'normal')
+      doc.text(account?.id ?? 'Tous les comptes', 148, 58)
+      doc.text(`Émis le ${formatDate(new Date())}`, 148, 64)
+
+      autoTable(doc, {
+        startY: 73,
+        head: [['Indicateur', 'Montant']],
+        body: [
+          //['Solde initial', formatPdfMoney(data.openingBalanceMinor)],
+          ['Dépenses', formatPdfMoney(data.expensesMinor)],
+          ['Revenus', formatPdfMoney(data.incomeMinor)],
+          ['Solde final', formatPdfMoney(data.balanceMinor)],
+        ],
+        theme: 'grid',
+        tableWidth: 120,
+        margin: { left: 14, right: 14 },
+        styles: { font: 'helvetica', fontSize: 10, cellPadding: 3, overflow: 'ellipsize' },
+        headStyles: { fillColor: [41, 65, 87], textColor: 255, fontStyle: 'bold' },
+        columnStyles: {
+          0: { cellWidth: 60 },
+          1: { cellWidth: 60, halign: 'right' },
+        },
+      })
+      const summaryFinalY = (doc as typeof doc & { lastAutoTable: { finalY: number } }).lastAutoTable.finalY
+      doc.setFontSize(12)
+      doc.setFont('helvetica', 'bold')
+      doc.text(`Détail des opérations`, 14, summaryFinalY + 12)
+      autoTable(doc, {
+        startY: summaryFinalY + 16,
+        head: [['Date', 'Opération', 'Compte', 'Catégorie', 'Moyen', 'Débit', 'Crédit']],
+        body: transactions.map((item) => {
+          const [debit, credit] = transactionDebitCredit(item, exportAccountId)
+          return [
+            formatDate(item.transactionDate),
+            item.description ? `${item.label}\n${item.description}` : item.label,
+            item.transferAccountName ? `${item.accountName} -> ${item.transferAccountName}` : item.accountName,
+            item.categoryName || 'Sans catégorie',
+            paymentMethodLabel(item.paymentMethod),
+            debit,
+            credit,
+          ]
+        }),
+        theme: 'grid',
+        showHead: 'everyPage',
+        pageBreak: 'auto',
+        rowPageBreak: 'avoid',
+        tableWidth: 269,
+        margin: { left: 14, right: 14, top: 14, bottom: 14 },
+        styles: { font: 'helvetica', fontSize: 7, cellPadding: 2, overflow: 'linebreak', valign: 'top' },
+        headStyles: { fillColor: [41, 65, 87], textColor: 255, fontStyle: 'bold', fontSize: 7 },
+        alternateRowStyles: { fillColor: [242, 246, 249] },
+        columnStyles: {
+          0: { cellWidth: 23 },
+          1: { cellWidth: 65 },
+          2: { cellWidth: 48 },
+          3: { cellWidth: 32 },
+          4: { cellWidth: 32 },
+          5: { cellWidth: 38, halign: 'right' },
+          6: { cellWidth: 38, halign: 'right' },
+        },
+      })
+      addPdfFooter(doc)
       doc.save(`samakalpe-rapport-${INITIAL_TODAY}.pdf`)
     } catch (error) { setRequestError(getErrorMessage(error)) }
   }
@@ -506,7 +602,7 @@ function ExportsPage() {
     <PageHeading eyebrow="VOS DONNÉES, VOTRE CONTRÔLE" title="Exporter vos données" subtitle="Téléchargez vos opérations ou vos rapports." />
     {requestError && <ErrorBanner message={requestError} />}
     <div className="export-grid export-grid-single">
-      <section className="panel export-card"><span className="settings-icon"><Download size={19} /></span><h2>Exporter vos données</h2><p>Téléchargez vos opérations ou une sauvegarde JSON de vos comptes, budgets, objectifs, catégories et thèmes.</p><div className="export-actions"><button className="button button-soft" onClick={() => void download('/transactions/export.csv', `samakalpe-transactions-${INITIAL_TODAY}.csv`)}><Download size={15} /> Transactions CSV</button><button className="button button-soft" onClick={() => void download('/export/data.json', `samakalpe-backup-${INITIAL_TODAY}.json`)}><Download size={15} /> Sauvegarde JSON</button><button className="button button-soft" onClick={() => void downloadPdf()}><Download size={15} /> Rapport PDF</button></div></section></div>
+      <section className="panel export-card"><span className="settings-icon"><Download size={19} /></span><h2>Exporter vos données</h2><p>Téléchargez un relevé bancaire PDF du mois en cours, avec les informations du titulaire, le compte et le détail de chaque opération.</p><div className="export-actions"><button className="button button-soft" onClick={() => void downloadPdf()}><Download size={15} /> Rapport PDF</button></div></section></div>
   </>
 }
 
@@ -817,6 +913,58 @@ function shiftMonth(month: string, offset: number) {
 function formatDate(value: string | Date) {
   const date = typeof value === 'string' && value.length === 10 ? new Date(`${value}T12:00:00`) : new Date(value)
   return new Intl.DateTimeFormat(getFormattingLocale(), { day: 'numeric', month: 'short', year: 'numeric' }).format(date)
+}
+
+function formatPdfMoney(minor: number | string) {
+  const amount = new Intl.NumberFormat('fr-FR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+    useGrouping: false,
+  }).format(Number(minor) / 100)
+  return `${amount} EUR`
+}
+
+function transactionDebitCredit(item: Transaction, selectedAccountId: string): [string, string] {
+  const amount = formatPdfMoney(item.amountMinor)
+  if (item.type === 'INCOME') return ['', amount]
+  if (item.type === 'EXPENSE') return [amount, '']
+  const incoming = Boolean(selectedAccountId && item.transferAccountId === selectedAccountId)
+  return incoming ? ['', amount] : [amount, '']
+}
+
+function paymentMethodLabel(method?: string) {
+  const methods: Record<string, string> = {
+    CARD: 'Carte',
+    TRANSFER: 'Virement',
+    CASH: 'Espèces',
+    DIRECT_DEBIT: 'Prélèvement',
+    BANK: 'Compte connecté',
+  }
+  return method ? methods[method] ?? method : 'Non renseigné'
+}
+
+async function blobToDataUrl(blob: Blob) {
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error('Le logo Samakalpè n’a pas pu être converti.'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+function addPdfFooter(doc: InstanceType<typeof import('jspdf').jsPDF>) {
+  const pageCount = doc.getNumberOfPages()
+  for (let page = 1; page <= pageCount; page++) {
+    doc.setPage(page)
+    doc.setDrawColor(214, 222, 230)
+    doc.line(14, 199, 283, 199)
+    doc.setFont('helvetica', 'normal')
+    doc.setFontSize(7)
+    doc.setTextColor(90, 102, 115)
+    doc.text('Samakalpè · Relevé établi automatiquement', 14, 204)
+    doc.text(`Page ${page} / ${pageCount}`, 283, 204, { align: 'right' })
+  }
+  doc.setTextColor(0, 0, 0)
 }
 
 function formatMonthLabel(value: string) {
