@@ -75,7 +75,7 @@ final class BridgeBankingService
     }
 
     /**
-     * @return array{accountCount: int, transactionCount: int, categoryWarning: ?string}
+     * @return array{accountCount: int, transactionCount: int, manualTransactionCount: int, categoryWarning: ?string}
      */
     public function synchronizeAccount(User $user, string $selectedAccountId): array
     {
@@ -227,7 +227,20 @@ final class BridgeBankingService
                 'initial_balance_minor' => 0,
             ], ['id' => $localAccountId, 'user_id' => $userId]);
 
-            return ['accountCount' => 1, 'transactionCount' => $importedTransactions, 'categoryWarning' => $categoryWarning];
+            $manualTransactionCount = (int) $this->connection->fetchOne(
+                'SELECT COUNT(*)
+                 FROM financial_transactions
+                 WHERE user_id = :user AND deleted_at IS NULL AND bridge_transaction_id IS NULL
+                   AND (account_id = :account OR transfer_account_id = :account)',
+                ['user' => $userId, 'account' => $localAccountId],
+            );
+
+            return [
+                'accountCount' => 1,
+                'transactionCount' => $importedTransactions,
+                'manualTransactionCount' => $manualTransactionCount,
+                'categoryWarning' => $categoryWarning,
+            ];
         });
     }
 

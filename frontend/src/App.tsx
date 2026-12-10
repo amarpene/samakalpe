@@ -338,11 +338,14 @@ function AccountsPage({ defaultCurrency }: { defaultCurrency: string }) {
     },
   })
   const { mutate: synchronizeBridge, error: synchronizationError, isPending: synchronizingBridge } = useMutation({
-    mutationFn: async (accountId: string) => (await http.post<{ accountCount: number; transactionCount: number; categoryWarning: string | null }>('/banking/sync', { accountId })).data,
-    onSuccess: async ({ accountCount, transactionCount, categoryWarning }) => {
+    mutationFn: async (accountId: string) => (await http.post<{ accountCount: number; transactionCount: number; manualTransactionCount: number; categoryWarning: string | null }>('/banking/sync', { accountId })).data,
+    onSuccess: async ({ accountCount, transactionCount, manualTransactionCount, categoryWarning }) => {
       await client.invalidateQueries()
       setShowBridgePicker(false)
-      setBridgeNotice(`${accountCount} compte${accountCount > 1 ? 's' : ''} et ${transactionCount} opération${transactionCount > 1 ? 's' : ''} synchronisés.`)
+      const manualNotice = manualTransactionCount > 0
+        ? ` ${manualTransactionCount} opération${manualTransactionCount > 1 ? 's' : ''} manuelle${manualTransactionCount > 1 ? 's' : ''} conservée${manualTransactionCount > 1 ? 's' : ''} et incluse${manualTransactionCount > 1 ? 's' : ''} dans le solde.`
+        : ''
+      setBridgeNotice(`${accountCount} compte${accountCount > 1 ? 's' : ''} et ${transactionCount} opération${transactionCount > 1 ? 's' : ''} synchronisés.${manualNotice}`)
       setBridgeCategoryWarning(categoryWarning ?? '')
     },
   })
