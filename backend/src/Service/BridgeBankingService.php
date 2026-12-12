@@ -66,7 +66,7 @@ final class BridgeBankingService
             throw new BridgeApiException('La configuration de l’URL du frontend est invalide.', 500);
         }
 
-        return rtrim($frontendUrl, '/').'/accounts?bridge=connected';
+        return rtrim($frontendUrl, '/').'/?bridge=connected';
     }
 
     /**

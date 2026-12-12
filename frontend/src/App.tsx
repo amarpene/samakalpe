@@ -46,6 +46,8 @@ function Samakalpe() {
   const [checking, setChecking] = useState(true)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('samakalpe-theme') === 'dark' ? 'dark' : 'light')
   const [accountPreference, setAccountPreference] = useState<{ userId: string; accountId: string } | null>(null)
+  const location = useLocation()
+  const navigate = useNavigate()
   const { data: accounts } = useQuery({
     queryKey: ['accounts'],
     queryFn: async () => (await http.get<Account[]>('/accounts')).data,
@@ -70,6 +72,12 @@ function Samakalpe() {
     document.documentElement.dataset.theme = theme
     localStorage.setItem('samakalpe-theme', theme)
   }, [theme])
+
+  useEffect(() => {
+    if (location.pathname === '/' && new URLSearchParams(location.search).get('bridge') === 'connected') {
+      navigate({ pathname: '/accounts', search: '?bridge=connected' }, { replace: true })
+    }
+  }, [location.pathname, location.search, navigate])
 
   useEffect(() => {
     document.documentElement.lang = user?.locale ?? 'fr'
