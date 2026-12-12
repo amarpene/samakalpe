@@ -130,7 +130,7 @@ Les e-mails servent aux liens de réinitialisation de mot de passe et aux notifi
 
 ## Déploiement sur Vercel
 
-Le fichier `vercel.json` déploie le frontend Vite et le backend Symfony comme deux services du même projet. Le backend utilise le `Dockerfile` du dossier `backend` et écoute sur le port `PORT` fourni par Vercel.
+Le fichier `vercel.json` déploie le frontend Vite et le backend Symfony comme deux services du même projet. Le backend utilise le `Dockerfile` du dossier `backend` et écoute sur le port `PORT` fourni par Vercel. Les sessions PHP sont stockées dans PostgreSQL afin de rester valides lorsque Vercel route les requêtes vers différentes instances du conteneur.
 
 Configurez dans les variables d’environnement Vercel, au minimum, `APP_ENV=prod`, `APP_DEBUG=0`, un `APP_SECRET` unique, `OPEN_EXCHANGE_RATES_APP_ID` et une `DATABASE_URL` pointant vers une base PostgreSQL accessible depuis Vercel. Configurez également `APP_FRONTEND_URL` avec le domaine du frontend. Vercel ne fournit pas de base PostgreSQL intégrée : utilisez une base hébergée et appliquez les migrations (`php bin/console doctrine:migrations:migrate --no-interaction`) après sa configuration. Ajoutez les variables SMTP et Bridge si ces fonctionnalités sont utilisées.
 

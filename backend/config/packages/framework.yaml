@@ -6,6 +6,7 @@ framework:
 
     # Note that the session will be started ONLY if you read or write from it.
     session:
+        handler_id: '%env(resolve:DATABASE_URL)%'
         cookie_httponly: true
         cookie_samesite: lax
         cookie_secure: auto
