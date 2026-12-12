@@ -2,10 +2,7 @@
   "services": {
     "frontend": {
       "root": "frontend/",
-      "framework": "vite",
-      "rewrites": [
-        { "source": "/(.*)", "destination": "/index.html" }
-      ]
+      "framework": "vite"
     },
     "backend": {
       "root": "backend/",
@@ -14,6 +11,7 @@
   },
   "rewrites": [
     { "source": "/api/(.*)", "destination": { "service": "backend" } },
+    { "source": "/accounts", "destination": { "service": "frontend", "path": "/" } },
     { "source": "/(.*)",     "destination": { "service": "frontend" } }
   ]
 }
