@@ -16,7 +16,7 @@ use Symfony\Component\Routing\Attribute\Route;
 final class BridgeBankingController extends AbstractController
 {
     #[Route('/connect', name: 'connect', methods: ['POST'])]
-    public function connect(BridgeBankingService $bridge): JsonResponse
+    public function connect(Request $request, BridgeBankingService $bridge): JsonResponse
     {
         $user = $this->getUser();
         if (!$user instanceof User) {
@@ -24,7 +24,12 @@ final class BridgeBankingController extends AbstractController
         }
 
         try {
-            return $this->json(['url' => $bridge->createManagementSession($user)]);
+            return $this->json([
+                'url' => $bridge->createManagementSession(
+                    $user,
+                    $request->headers->get('Origin'),
+                ),
+            ]);
         } catch (BridgeApiException $error) {
             return $this->json(['error' => $error->getMessage()], $error->statusCode);
         }

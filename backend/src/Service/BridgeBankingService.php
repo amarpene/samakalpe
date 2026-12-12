@@ -28,11 +28,11 @@ final class BridgeBankingService
     ) {
     }
 
-    public function createManagementSession(User $user): string
+    public function createManagementSession(User $user, ?string $frontendOrigin): string
     {
         $bridgeUserUuid = $this->getOrCreateBridgeUser($user);
         $accessToken = $this->createAccessToken($bridgeUserUuid);
-        $callbackUrl = rtrim($this->frontendUrl, '/').'/accounts?bridge=connected';
+        $callbackUrl = $this->callbackUrl($frontendOrigin);
         $session = $this->request('POST', '/v3/aggregation/user-management-sessions', [
             'user_email' => $user->getEmail(),
             'country_code' => 'FR',
@@ -51,6 +51,22 @@ final class BridgeBankingService
         }
 
         return $url;
+    }
+
+    private function callbackUrl(?string $frontendOrigin): string
+    {
+        $frontendUrl = $frontendOrigin ?? $this->frontendUrl;
+        $parts = parse_url($frontendUrl);
+
+        if (!is_array($parts)
+            || !isset($parts['scheme'], $parts['host'])
+            || !in_array($parts['scheme'], ['http', 'https'], true)
+            || isset($parts['user'], $parts['pass'], $parts['query'], $parts['fragment'])
+            || (isset($parts['path']) && $parts['path'] !== '/' && $parts['path'] !== '')) {
+            throw new BridgeApiException('La configuration de l’URL du frontend est invalide.', 500);
+        }
+
+        return rtrim($frontendUrl, '/').'/accounts?bridge=connected';
     }
 
     /**
