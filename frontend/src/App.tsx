@@ -5,11 +5,12 @@ import { BrowserRouter, NavLink, Navigate, Route, Routes, useLocation, useNaviga
 import {
   ArrowDownLeft, ArrowDownRight, ArrowLeftRight, ArrowUpRight, Bell, BriefcaseBusiness, CalendarDays,
   ChartNoAxesCombined, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, CreditCard,
-  Download, Ellipsis, Filter, LayoutDashboard, LogOut, Menu, Moon, Pencil, Plus, Search, Settings,
+  Download, Ellipsis, Filter, LayoutDashboard, LogOut, Menu, MessageCircle, Moon, Pencil, Plus, Search, Settings,
   Landmark, Sparkles, Sun, Tags, Target, TrendingDown, TrendingUp, Wallet, X,
 } from 'lucide-react'
 import {
-  type Account, type AuthUser, type BridgeAccountOption, type Budget, type Category, type NotificationFeed, type Overview,
+  type Account, type AssistantChatResponse, type AuthUser, type BridgeAccountOption, type Budget, type Category, type FinancialIntelligence,
+  type NotificationFeed, type Overview,
   type SavingsGoal, type SavingsGoalContribution, type Theme,
   type Transaction, configureMoneyFormatting, createTransaction, fetchOpenExchangeCurrencies, fetchOpenExchangeRates,
   formatMoney, getErrorMessage, getFormattingLocale, getMoneyFormattingRevision, http, parseMoney, refreshCsrfToken, subscribeMoneyFormatting,
@@ -33,6 +34,7 @@ const navItems = [
   { to: '/budgets', label: 'Budgets', icon: ChartNoAxesCombined },
   { to: '/goals', label: 'Objectifs', icon: Target },
   { to: '/analytics', label: 'Analyses', icon: Tags },
+  { to: '/assistant', label: 'Assistant IA', icon: MessageCircle },
   { to: '/categories', label: 'Catégories & thèmes', icon: Sparkles },
   { to: '/exports', label: 'Exports', icon: Download },
 ]
@@ -111,6 +113,7 @@ function Samakalpe() {
     <Route path="/budgets" element={<BudgetsPage />} />
     <Route path="/goals" element={<GoalsPage />} />
     <Route path="/analytics" element={<AnalyticsPage selectedAccountId={activeAccountId} />} />
+    <Route path="/assistant" element={<AssistantPage selectedAccountId={activeAccountId} />} />
     <Route path="/categories" element={<OrganizerPage />} />
     <Route path="/exports" element={<ExportsPage user={user} accounts={accounts ?? []} selectedAccountId={activeAccountId} />} />
     <Route path="/settings" element={<SettingsPage user={user} onUpdate={setUser} />} />
@@ -620,11 +623,153 @@ function ExportsPage({ user, accounts, selectedAccountId }: { user: AuthUser; ac
 function AnalyticsPage({ selectedAccountId }: { selectedAccountId: string }) {
   const month = INITIAL_MONTH
   const { data, isLoading, error } = useQuery({ queryKey: ['overview', month, selectedAccountId], queryFn: async () => (await http.get<Overview>('/analytics/overview', { params: { month, accountId: selectedAccountId || undefined } })).data })
+  const intelligenceQuery = useQuery({
+    queryKey: ['intelligence', month, selectedAccountId],
+    queryFn: async () => (await http.get<FinancialIntelligence>('/analytics/intelligence', { params: { month, accountId: selectedAccountId || undefined } })).data,
+  })
+  const intelligence = intelligenceQuery.data
   return <>
     <PageHeading eyebrow="PRENDRE DU RECUL" title="Analyses financières" subtitle="Comprenez les tendances derrière vos habitudes." />
-    {error && <ErrorBanner message={getErrorMessage(error)} />}{isLoading ? <LoadingState /> : data && <><section className="metric-grid analysis-metrics">
-      <MetricCard title="Revenus" value={formatMoney(data.incomeMinor)} icon={<TrendingUp size={17} />} detail="Ce mois-ci" tone="green" /><MetricCard title="Dépenses" value={formatMoney(data.expensesMinor)} icon={<TrendingDown size={17} />} detail="Ce mois-ci" tone="rose" />
-    </section><div className="dashboard-grid analytics-charts"><article className="panel cashflow-panel"><div className="panel-heading"><div><span className="eyebrow">SIX DERNIERS MOIS</span><h2>Revenus et dépenses</h2></div></div>{data.cashFlow.some((row) => row.income || row.expenses) ? <Suspense fallback={<LoadingState />}><CashFlowChart rows={data.cashFlow} height={300} /></Suspense> : <EmptyChart title="Il n’y a pas encore de données" copy="Les tendances s’afficheront après vos premières opérations." />}</article><article className="panel categories-panel"><div className="panel-heading"><div><span className="eyebrow">CE MOIS-CI</span><h2>Répartition des dépenses</h2></div></div>{data.categories.length ? <Suspense fallback={<LoadingState />}><CategoryBreakdown categories={data.categories} /></Suspense> : <EmptyChart title="Aucune dépense à analyser" copy="Votre répartition par catégorie apparaîtra ici." compact />}</article></div></>}
+    {(error || intelligenceQuery.error) && <ErrorBanner message={getErrorMessage(error || intelligenceQuery.error)} />}
+    {isLoading || intelligenceQuery.isLoading ? <LoadingState /> : data && intelligence && <>
+      <section className="metric-grid analysis-metrics">
+        <MetricCard title="Revenus" value={formatMoney(data.incomeMinor)} icon={<TrendingUp size={17} />} detail="Ce mois-ci" tone="green" />
+        <MetricCard title="Dépenses" value={formatMoney(data.expensesMinor)} icon={<TrendingDown size={17} />} detail="Ce mois-ci" tone="rose" />
+        <MetricCard title="Taux d’épargne" value={intelligence.indicators.savingsRate === null ? '—' : `${intelligence.indicators.savingsRate}%`} icon={<Target size={17} />} detail="Part des revenus restant" tone="violet" />
+        <MetricCard title="Solde projeté" value={formatMoney(intelligence.forecast.months[2]?.projectedBalanceMinor ?? intelligence.forecast.currentBalanceMinor)} icon={<ChartNoAxesCombined size={17} />} detail="Dans trois mois" tone="blue" />
+      </section>
+      <div className="dashboard-grid analytics-charts">
+        <article className="panel cashflow-panel">
+          <div className="panel-heading"><div><span className="eyebrow">SIX DERNIERS MOIS</span><h2>Revenus et dépenses</h2></div></div>
+          {data.cashFlow.some((row) => row.income || row.expenses) ? <Suspense fallback={<LoadingState />}><CashFlowChart rows={data.cashFlow} height={300} /></Suspense> : <EmptyChart title="Il n’y a pas encore de données" copy="Les tendances s’afficheront après vos premières opérations." />}
+        </article>
+        <article className="panel categories-panel">
+          <div className="panel-heading"><div><span className="eyebrow">CE MOIS-CI</span><h2>Répartition des dépenses</h2></div></div>
+          {data.categories.length ? <Suspense fallback={<LoadingState />}><CategoryBreakdown categories={data.categories} /></Suspense> : <EmptyChart title="Aucune dépense à analyser" copy="Votre répartition par catégorie apparaîtra ici." compact />}
+        </article>
+      </div>
+      <div className="intelligence-grid">
+        <article className="panel intelligence-panel">
+          <div className="panel-heading"><div><span className="eyebrow">RECOMMANDATIONS</span><h2>Votre prochain meilleur geste</h2></div><Sparkles size={18} /></div>
+          <div className="recommendation-list">
+            {intelligence.recommendations.map((recommendation) => <div className={`recommendation-row priority-${recommendation.priority}`} key={recommendation.title}>
+              <span className="recommendation-dot" />
+              <div><strong>{recommendation.title}</strong><p>{recommendation.message}</p></div>
+            </div>)}
+          </div>
+        </article>
+        <article className="panel intelligence-panel">
+          <div className="panel-heading"><div><span className="eyebrow">HABITUDES</span><h2>Ce que vos dépenses révèlent</h2></div><Tags size={18} /></div>
+          <div className="habit-grid">
+            <div><span>Catégorie dominante</span><strong>{intelligence.habits.topCategory ?? 'Aucune'}</strong><small>{intelligence.habits.topCategoryShare}% des dépenses</small></div>
+            <div><span>Dépenses récurrentes</span><strong>{intelligence.habits.recurringExpenseCount}</strong><small>{formatMoney(intelligence.habits.recurringExpenseMinor)} ce mois-ci</small></div>
+            <div><span>Coûts récurrents</span><strong>{intelligence.indicators.fixedCostRatio}%</strong><small>Part des dépenses actuelles</small></div>
+            <div><span>Variabilité</span><strong>{intelligence.indicators.expenseVolatility}%</strong><small>Écart des dépenses mensuelles</small></div>
+          </div>
+        </article>
+      </div>
+      <div className="intelligence-grid">
+        <article className="panel intelligence-panel">
+          <div className="panel-heading"><div><span className="eyebrow">ANOMALIES</span><h2>Dépenses à vérifier</h2></div><TrendingDown size={18} /></div>
+          {intelligence.anomalies.length ? <div className="anomaly-list">{intelligence.anomalies.map((anomaly) => <div className="anomaly-row" key={anomaly.transactionId}>
+            <span className={`anomaly-severity ${anomaly.severity}`}>{anomaly.severity === 'high' ? 'Élevée' : 'À surveiller'}</span>
+            <div><strong>{anomaly.title}</strong><p>{anomaly.category} · {anomaly.message}</p></div>
+            <b>{formatMoney(anomaly.amountMinor)}</b>
+          </div>)}</div> : <p className="intelligence-empty">Aucune dépense inhabituelle détectée sur ce mois.</p>}
+        </article>
+        <article className="panel intelligence-panel">
+          <div className="panel-heading"><div><span className="eyebrow">PRÉVISION</span><h2>Trajectoire à trois mois</h2></div><ChartNoAxesCombined size={18} /></div>
+          <div className="forecast-summary"><span>Confiance {intelligence.forecast.confidence === 'high' ? 'élevée' : intelligence.forecast.confidence === 'medium' ? 'moyenne' : 'faible'}</span><strong>{formatMoney(intelligence.forecast.monthlyNetAverageMinor)} / mois</strong></div>
+          <div className="forecast-list">{intelligence.forecast.months.map((forecast) => <div key={forecast.period}><span>{formatMonthLabel(forecast.period)}</span><strong>{formatMoney(forecast.projectedBalanceMinor)}</strong></div>)}</div>
+          <p className="forecast-disclaimer">Projection basée sur votre moyenne de flux récente. Elle ne remplace pas une prévision bancaire.</p>
+        </article>
+      </div>
+    </>}
+  </>
+}
+
+function AssistantPage({ selectedAccountId }: { selectedAccountId: string }) {
+  type ChatMessage = { id: string; role: 'user' | 'assistant'; content: string }
+  const [draft, setDraft] = useState('')
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    {
+      id: 'welcome',
+      role: 'assistant',
+      content: 'Bonjour. Posez-moi une question sur vos revenus, dépenses, budgets, objectifs ou votre trajectoire financière.',
+    },
+  ])
+  const chat = useMutation({
+    mutationFn: async (payload: { message: string; history: { role: 'user' | 'assistant'; content: string }[]; accountId?: string }) =>
+      (await http.post<AssistantChatResponse>('/assistant/chat', payload)).data,
+  })
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const message = draft.trim()
+    if (!message || chat.isPending) return
+    const history = messages
+      .filter((item) => item.id !== 'welcome')
+      .slice(-12)
+      .map(({ role, content }) => ({ role, content }))
+    const userMessage: ChatMessage = { id: `user-${Date.now()}`, role: 'user', content: message }
+    setMessages((current) => [...current, userMessage])
+    setDraft('')
+    chat.mutate({
+      message,
+      history,
+      accountId: selectedAccountId || undefined,
+    }, {
+      onSuccess: (response) => setMessages((current) => [...current, {
+        id: `assistant-${Date.now()}`,
+        role: 'assistant',
+        content: response.answer,
+      }]),
+    })
+  }
+
+  const suggestions = [
+    'Quelle est ma situation financière ce mois-ci ?',
+    'Pourquoi mes dépenses ont-elles augmenté ?',
+    'Quels risques budgétaires dois-je surveiller ?',
+  ]
+
+  return <>
+    <PageHeading eyebrow="ASSISTANT PERSONNEL" title="Parlez à votre assistant financier" subtitle="L’assistant analyse les données de votre espace pour répondre à vos questions." />
+    {chat.error && <ErrorBanner message={getErrorMessage(chat.error)} />}
+    <section className="panel assistant-card">
+      <div className="assistant-context">
+        <span><MessageCircle size={15} /> Analyse contextuelle</span>
+        <small>{selectedAccountId ? 'Données du compte sélectionné' : 'Données de tous vos comptes'}</small>
+      </div>
+      <div className="assistant-messages" aria-live="polite">
+        {messages.map((item) => <div className={`assistant-message ${item.role}`} key={item.id}>
+          <span>{item.role === 'assistant' ? 'Samakalpè' : 'Vous'}</span>
+          <p>{item.content}</p>
+        </div>)}
+        {chat.isPending && <div className="assistant-message assistant"><span>Samakalpè</span><p className="assistant-thinking">Analyse de vos données…</p></div>}
+      </div>
+      {messages.length === 1 && <div className="assistant-suggestions">
+        {suggestions.map((suggestion) => <button type="button" key={suggestion} onClick={() => setDraft(suggestion)}>{suggestion}</button>)}
+      </div>}
+      <form className="assistant-form" onSubmit={submit}>
+        <label htmlFor="assistant-question">Votre question</label>
+        <div>
+          <textarea
+            id="assistant-question"
+            value={draft}
+            maxLength={4000}
+            rows={2}
+            disabled={chat.isPending}
+            placeholder="Exemple : Où puis-je réduire mes dépenses ?"
+            onChange={(event) => setDraft(event.target.value)}
+          />
+          <button className="button button-primary" type="submit" disabled={chat.isPending || draft.trim() === ''}>
+            {chat.isPending ? 'Analyse…' : 'Envoyer'}<ArrowUpRight size={16} />
+          </button>
+        </div>
+        <small>Les réponses sont générées par Claude (Anthropic) à partir des données financières de votre espace. Elles ne constituent pas des conseils financiers personnalisés.</small>
+      </form>
+    </section>
   </>
 }
 

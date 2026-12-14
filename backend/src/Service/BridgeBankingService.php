@@ -14,11 +14,6 @@ final class BridgeBankingService
 {
     private const API_BASE = 'https://api.bridgeapi.io';
     private const API_VERSION = '2025-01-15';
-    private const BRIDGE_CATEGORY_COLORS = [
-        '#2563EB', '#059669', '#D97706', '#7C3AED', '#DB2777', '#0891B2',
-        '#65A30D', '#DC2626', '#4F46E5', '#0D9488', '#C2410C', '#9333EA',
-    ];
-
     public function __construct(
         private readonly HttpClientInterface $httpClient,
         private readonly Connection $connection,
@@ -364,20 +359,20 @@ final class BridgeBankingService
             if ($category['parentId'] !== null && $parentId === null) {
                 throw new BridgeApiException('Bridge a renvoyé une hiérarchie de catégories invalide.');
             }
-            $localId = $this->connection->fetchOne(
-                'SELECT id FROM categories WHERE user_id = :user AND bridge_category_id = :bridgeCategory',
+            $localCategory = $this->connection->fetchAssociative(
+                'SELECT id, color FROM categories WHERE user_id = :user AND bridge_category_id = :bridgeCategory',
                 ['user' => $userId, 'bridgeCategory' => $category['id']],
             );
             $values = [
                 'parent_id' => $parentId,
                 'name' => $category['name'],
                 'type' => 'BOTH',
-                'color' => $this->bridgeCategoryColor($category['id']),
                 'icon' => 'tag',
                 'is_system' => true,
                 'is_active' => true,
             ];
-            if (is_string($localId)) {
+            if (is_array($localCategory) && is_string($localCategory['id'])) {
+                $localId = $localCategory['id'];
                 $this->connection->update('categories', $values, ['id' => $localId, 'user_id' => $userId]);
             } else {
                 $localId = Uuid::v7()->toRfc4122();
@@ -385,6 +380,7 @@ final class BridgeBankingService
                     'id' => $localId,
                     'user_id' => $userId,
                     'bridge_category_id' => $category['id'],
+                    'color' => $this->uniqueCategoryColor($userId, $category['id']),
                     ...$values,
                 ]);
             }
@@ -394,11 +390,58 @@ final class BridgeBankingService
         return $localIds;
     }
 
-    private function bridgeCategoryColor(string $categoryId): string
+    private function uniqueCategoryColor(string $userId, string $categoryId): string
     {
-        $index = hexdec(substr(hash('sha256', $categoryId), 0, 8)) % count(self::BRIDGE_CATEGORY_COLORS);
+        $usedColors = [];
+        foreach ($this->connection->fetchFirstColumn(
+            'SELECT color FROM categories WHERE user_id = :user AND is_active = TRUE',
+            ['user' => $userId],
+        ) as $color) {
+            $usedColors[strtoupper((string) $color)] = true;
+        }
 
-        return self::BRIDGE_CATEGORY_COLORS[$index];
+        $startHue = hexdec(substr(hash('sha256', $categoryId), 0, 8)) % 360;
+        for ($offset = 0; $offset < 360; ++$offset) {
+            $candidate = $this->hslToHex(($startHue + $offset) % 360, 68, 46);
+            if (!isset($usedColors[$candidate])) {
+                return $candidate;
+            }
+        }
+
+        return $this->hslToHex($startHue, 72, 54);
+    }
+
+    private function hslToHex(int $hue, int $saturation, int $lightness): string
+    {
+        $h = $hue / 360;
+        $s = $saturation / 100;
+        $l = $lightness / 100;
+        $q = $l < 0.5 ? $l * (1 + $s) : $l + $s - ($l * $s);
+        $p = 2 * $l - $q;
+        $channel = static function (float $value) use ($p, $q): int {
+            if ($value < 0) {
+                $value += 1;
+            } elseif ($value > 1) {
+                $value -= 1;
+            }
+            if ($value < 1 / 6) {
+                return (int) round(($p + (($q - $p) * 6 * $value)) * 255);
+            }
+            if ($value < 1 / 2) {
+                return (int) round($q * 255);
+            }
+            if ($value < 2 / 3) {
+                return (int) round(($p + (($q - $p) * (2 / 3 - $value) * 6)) * 255);
+            }
+
+            return (int) round($p * 255);
+        };
+
+        return sprintf('#%02X%02X%02X',
+            $channel($h + 1 / 3),
+            $channel($h),
+            $channel($h - 1 / 3),
+        );
     }
 
     private function maskIdentifier(mixed $value): ?string

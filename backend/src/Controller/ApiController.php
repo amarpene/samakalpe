@@ -4,6 +4,8 @@ namespace App\Controller;
 
 use App\Entity\User;
 use App\Service\EmailNotificationService;
+use App\Service\AnthropicApiException;
+use App\Service\AnthropicAssistantService;
 use App\Service\OpenExchangeRatesException;
 use App\Service\OpenExchangeRatesService;
 use Doctrine\DBAL\Connection;
@@ -755,6 +757,228 @@ final class ApiController extends AbstractController
         ]);
     }
 
+    #[Route('/analytics/intelligence', name: 'api_analytics_intelligence', methods: ['GET'])]
+    public function intelligence(Request $request): JsonResponse
+    {
+        $userId = $this->userId();
+        $accountId = $request->query->get('accountId');
+        if ($accountId === '') {
+            $accountId = null;
+        }
+        if ($accountId !== null && (!is_string($accountId) || !Uuid::isValid($accountId)
+            || !$this->connection->fetchOne(
+                'SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL',
+                ['id' => $accountId, 'user' => $userId],
+            ))) {
+            return $this->json(['error' => 'Le compte sélectionné est invalide.'], 422);
+        }
+
+        $month = $request->query->get('month', (new \DateTimeImmutable())->format('Y-m'));
+        if (!is_string($month) || !preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
+            return $this->json(['error' => 'Le mois demandé est invalide.'], 400);
+        }
+
+        $end = (new \DateTimeImmutable($month.'-01'))->modify('+1 month')->format('Y-m-d');
+        $start = (new \DateTimeImmutable($month.'-01'))->modify('-11 months')->format('Y-m-d');
+        $accountCondition = $accountId === null ? '' : ' AND account_id = :accountId';
+        $parameters = ['user' => $userId, 'start' => $start, 'end' => $end];
+        if ($accountId !== null) {
+            $parameters['accountId'] = $accountId;
+        }
+
+        $transactions = $this->connection->fetchAllAssociative(
+            'SELECT t.id, t.label, t.type, t.amount_minor AS "amountMinor", t.transaction_date AS "transactionDate",
+                    COALESCE(c.name, \'Sans catégorie\') AS "categoryName"
+             FROM financial_transactions t
+             LEFT JOIN categories c ON c.id = t.category_id
+             WHERE t.user_id = :user AND t.deleted_at IS NULL AND t.type IN (\'INCOME\', \'EXPENSE\')
+               AND t.transaction_date >= :start AND t.transaction_date < :end'.$accountCondition.'
+             ORDER BY t.transaction_date',
+            $parameters,
+        );
+
+        $cashFlow = $this->cashFlow($userId, $month, $accountId);
+        $currentCashFlow = $cashFlow[count($cashFlow) - 1];
+        $income = (int) $currentCashFlow['income'];
+        $expenses = (int) $currentCashFlow['expenses'];
+        $savingsRate = $income === 0 ? null : round((($income - $expenses) / $income) * 100, 1);
+        $expenseRatio = $income === 0 ? null : round(($expenses / $income) * 100, 1);
+
+        $expenseValues = array_map(static fn(array $row): int => (int) $row['expenses'], $cashFlow);
+        $expenseAverage = count($expenseValues) > 0 ? array_sum($expenseValues) / count($expenseValues) : 0.0;
+        $expenseVariance = 0.0;
+        foreach ($expenseValues as $value) {
+            $expenseVariance += (($value - $expenseAverage) ** 2);
+        }
+        $expenseVolatility = $expenseAverage === 0.0
+            ? 0.0
+            : round((sqrt($expenseVariance / count($expenseValues)) / $expenseAverage) * 100, 1);
+
+        $categoryTotals = [];
+        $recurringPatterns = [];
+        $currentTransactions = [];
+        foreach ($transactions as $transaction) {
+            $period = substr((string) $transaction['transactionDate'], 0, 7);
+            if ($transaction['type'] !== 'EXPENSE') {
+                continue;
+            }
+            $amount = (int) $transaction['amountMinor'];
+            if ($period === $month) {
+                $category = (string) $transaction['categoryName'];
+                $categoryTotals[$category] = ($categoryTotals[$category] ?? 0) + $amount;
+                $currentTransactions[] = $transaction;
+            }
+            $pattern = mb_strtolower((string) $transaction['label']).'|'.$amount;
+            $recurringPatterns[$pattern][$period] = true;
+        }
+
+        arsort($categoryTotals);
+        $topCategory = array_key_first($categoryTotals);
+        $topCategoryAmount = $topCategory === null ? 0 : (int) $categoryTotals[$topCategory];
+        $topCategoryShare = $expenses === 0 ? 0.0 : round(($topCategoryAmount / $expenses) * 100, 1);
+
+        $recurringExpenseMinor = 0;
+        $recurringExpenseCount = 0;
+        foreach ($recurringPatterns as $pattern => $periods) {
+            if (count($periods) < 3) {
+                continue;
+            }
+            $recurringExpenseCount++;
+            $amount = (int) substr((string) strrchr($pattern, '|'), 1);
+            if (isset($periods[$month])) {
+                $recurringExpenseMinor += $amount;
+            }
+        }
+        $fixedCostRatio = $expenses === 0 ? 0.0 : round(($recurringExpenseMinor / $expenses) * 100, 1);
+
+        $categorySamples = [];
+        foreach ($transactions as $transaction) {
+            $period = substr((string) $transaction['transactionDate'], 0, 7);
+            if ($transaction['type'] !== 'EXPENSE' || $period >= $month || $period < (new \DateTimeImmutable($month.'-01'))->modify('-6 months')->format('Y-m')) {
+                continue;
+            }
+            $categorySamples[(string) $transaction['categoryName']][] = (int) $transaction['amountMinor'];
+        }
+
+        $anomalies = [];
+        foreach ($currentTransactions as $transaction) {
+            $samples = $categorySamples[(string) $transaction['categoryName']] ?? [];
+            if (count($samples) < 3) {
+                continue;
+            }
+            $average = array_sum($samples) / count($samples);
+            $variance = 0.0;
+            foreach ($samples as $sample) {
+                $variance += (($sample - $average) ** 2);
+            }
+            $standardDeviation = sqrt($variance / count($samples));
+            $threshold = max($average * 2, $average + (2 * $standardDeviation));
+            $amount = (int) $transaction['amountMinor'];
+            if ($amount >= $threshold) {
+                $anomalies[] = [
+                    'transactionId' => (string) $transaction['id'],
+                    'title' => (string) $transaction['label'],
+                    'category' => (string) $transaction['categoryName'],
+                    'amountMinor' => $amount,
+                    'severity' => $amount >= $average * 3 ? 'high' : 'medium',
+                    'message' => 'Cette dépense est nettement supérieure à l’habitude de cette catégorie.',
+                ];
+            }
+        }
+        usort($anomalies, static fn(array $left, array $right): int => $right['amountMinor'] <=> $left['amountMinor']);
+
+        $fullMonths = array_slice($cashFlow, 0, 5);
+        $fullMonthNets = array_map(static fn(array $row): int => (int) $row['income'] - (int) $row['expenses'], $fullMonths);
+        $monthlyNetAverage = count($fullMonthNets) > 0 ? (int) round(array_sum($fullMonthNets) / count($fullMonthNets)) : 0;
+        $currentBalance = $this->balanceMinor($userId, $accountId);
+        $forecast = [];
+        for ($index = 1; $index <= 3; $index++) {
+            $period = (new \DateTimeImmutable($month.'-01'))->modify("+{$index} months")->format('Y-m');
+            $forecast[] = [
+                'period' => $period,
+                'projectedBalanceMinor' => $currentBalance + ($monthlyNetAverage * $index),
+            ];
+        }
+        $confidence = count($fullMonthNets) >= 4 ? 'high' : (count($fullMonthNets) >= 2 ? 'medium' : 'low');
+
+        $recommendations = [];
+        $projectedBalance = $forecast[2]['projectedBalanceMinor'];
+        if ($projectedBalance < 0) {
+            $recommendations[] = [
+                'priority' => 'high',
+                'title' => 'Risque de solde négatif',
+                'message' => 'Votre trajectoire actuelle pourrait conduire à un solde négatif dans les trois prochains mois.',
+            ];
+        }
+        if ($expenseRatio !== null && $expenseRatio > 90) {
+            $recommendations[] = [
+                'priority' => 'high',
+                'title' => 'Marge disponible très faible',
+                'message' => 'Vos dépenses représentent plus de 90 % de vos revenus ce mois-ci.',
+            ];
+        } elseif ($savingsRate !== null && $savingsRate < 10) {
+            $recommendations[] = [
+                'priority' => 'medium',
+                'title' => 'Renforcer votre épargne',
+                'message' => 'Votre taux d’épargne est inférieur à 10 %. Essayez de fixer une cible mensuelle réaliste.',
+            ];
+        }
+        if ($topCategory !== null && $topCategoryShare >= 40) {
+            $recommendations[] = [
+                'priority' => 'medium',
+                'title' => 'Concentration sur '.$topCategory,
+                'message' => sprintf('%s représente %.1f %% de vos dépenses ce mois-ci.', $topCategory, $topCategoryShare),
+            ];
+        }
+        if ($expenseVolatility >= 30) {
+            $recommendations[] = [
+                'priority' => 'medium',
+                'title' => 'Dépenses irrégulières',
+                'message' => 'Vos dépenses mensuelles varient fortement. Un budget tampon pourrait sécuriser vos mois difficiles.',
+            ];
+        }
+        if ($anomalies !== []) {
+            $recommendations[] = [
+                'priority' => 'high',
+                'title' => 'Vérifier les dépenses inhabituelles',
+                'message' => count($anomalies).' dépense(s) dépasse(nt) significativement vos habitudes récentes.',
+            ];
+        }
+        if ($recommendations === []) {
+            $recommendations[] = [
+                'priority' => 'low',
+                'title' => 'Trajectoire stable',
+                'message' => 'Vos dépenses restent cohérentes avec vos revenus. Continuez à suivre vos objectifs.',
+            ];
+        }
+
+        return $this->json([
+            'month' => $month,
+            'currency' => 'EUR',
+            'indicators' => [
+                'savingsRate' => $savingsRate,
+                'expenseRatio' => $expenseRatio,
+                'monthlyNetAverageMinor' => $monthlyNetAverage,
+                'expenseVolatility' => $expenseVolatility,
+                'fixedCostRatio' => $fixedCostRatio,
+            ],
+            'habits' => [
+                'topCategory' => $topCategory,
+                'topCategoryShare' => $topCategoryShare,
+                'recurringExpenseCount' => $recurringExpenseCount,
+                'recurringExpenseMinor' => $recurringExpenseMinor,
+            ],
+            'anomalies' => array_slice($anomalies, 0, 5),
+            'recommendations' => array_slice($recommendations, 0, 5),
+            'forecast' => [
+                'currentBalanceMinor' => $currentBalance,
+                'monthlyNetAverageMinor' => $monthlyNetAverage,
+                'confidence' => $confidence,
+                'months' => $forecast,
+            ],
+        ]);
+    }
+
     #[Route('/analytics/cash-flow', name: 'api_analytics_cash_flow', methods: ['GET'])]
     public function cashFlowEndpoint(Request $request): JsonResponse
     {
@@ -776,6 +1000,56 @@ final class ApiController extends AbstractController
         }
 
         return $this->json(['currency' => 'EUR', 'interval' => 'month', 'data' => $this->cashFlow($userId, $month, $accountId)]);
+    }
+
+    #[Route('/assistant/chat', name: 'api_assistant_chat', methods: ['POST'])]
+    public function assistantChat(Request $request, AnthropicAssistantService $assistant): JsonResponse
+    {
+        $data = $request->toArray();
+        $message = trim((string) ($data['message'] ?? ''));
+        if ($message === '' || mb_strlen($message) > 4000) {
+            return $this->json(['error' => 'Votre question doit contenir entre 1 et 4000 caractères.'], 422);
+        }
+
+        $history = $data['history'] ?? [];
+        if (!is_array($history) || count($history) > 12) {
+            return $this->json(['error' => 'L’historique de conversation est invalide.'], 422);
+        }
+        $validatedHistory = [];
+        foreach ($history as $item) {
+            if (!is_array($item)
+                || !in_array($item['role'] ?? null, ['user', 'assistant'], true)
+                || !is_string($item['content'] ?? null)
+                || trim((string) $item['content']) === ''
+                || mb_strlen((string) $item['content']) > 4000) {
+                return $this->json(['error' => 'L’historique de conversation est invalide.'], 422);
+            }
+            $validatedHistory[] = [
+                'role' => $item['role'],
+                'content' => trim((string) $item['content']),
+            ];
+        }
+
+        $accountId = $data['accountId'] ?? null;
+        if ($accountId === '' || $accountId === null) {
+            $accountId = null;
+        } elseif (!is_string($accountId) || !Uuid::isValid($accountId)
+            || !$this->connection->fetchOne(
+                'SELECT 1 FROM accounts WHERE id = :id AND user_id = :user AND archived_at IS NULL',
+                ['id' => $accountId, 'user' => $this->userId()],
+            )) {
+            return $this->json(['error' => 'Le compte sélectionné est invalide.'], 422);
+        }
+
+        /** @var User $user */
+        $user = $this->getUser();
+        try {
+            $answer = $assistant->chat($user, $message, $validatedHistory, $accountId);
+        } catch (AnthropicApiException $error) {
+            return $this->json(['error' => $error->getMessage()], $error->statusCode);
+        }
+
+        return $this->json(['answer' => $answer]);
     }
 
     #[Route('/budgets', name: 'api_budgets_list', methods: ['GET'])]
@@ -1194,7 +1468,7 @@ final class ApiController extends AbstractController
     private function cashFlow(string $userId, string $month, ?string $accountId = null): array
     {
         $end = (new \DateTimeImmutable($month.'-01'))->modify('+1 month');
-        $start = $end->modify('-5 months')->format('Y-m-d');
+        $start = $end->modify('-6 months')->format('Y-m-d');
         $accountCondition = $accountId === null ? '' : ' AND account_id = :accountId';
         $parameters = ['user' => $userId, 'start' => $start, 'end' => $end->format('Y-m-d')];
         if ($accountId !== null) {
@@ -1226,6 +1500,39 @@ final class ApiController extends AbstractController
         }
 
         return $result;
+    }
+
+    private function balanceMinor(string $userId, ?string $accountId = null): int
+    {
+        $accountCondition = $accountId === null ? '' : ' AND a.id = :accountId';
+        $parameters = ['user' => $userId];
+        if ($accountId !== null) {
+            $parameters['accountId'] = $accountId;
+        }
+
+        return (int) $this->connection->fetchOne(
+            'SELECT COALESCE(SUM(a.initial_balance_minor + COALESCE(t.balance_change, 0)), 0)
+             FROM accounts a
+             LEFT JOIN (
+               SELECT movements.account_id, SUM(movements.balance_change) AS balance_change
+               FROM (
+                   SELECT account_id, SUM(CASE WHEN type = \'INCOME\' THEN amount_minor WHEN type IN (\'EXPENSE\', \'TRANSFER\') THEN -amount_minor ELSE 0 END) AS balance_change
+                   FROM financial_transactions WHERE user_id = :user AND deleted_at IS NULL GROUP BY account_id
+                   UNION ALL
+                   SELECT transfer_account_id AS account_id, SUM(amount_minor) AS balance_change
+                   FROM financial_transactions WHERE user_id = :user AND type = \'TRANSFER\' AND deleted_at IS NULL GROUP BY transfer_account_id
+                   UNION ALL
+                   SELECT c.account_id, -SUM(c.amount_minor) AS balance_change
+                   FROM savings_goal_contributions c
+                   JOIN savings_goals g ON g.id = c.savings_goal_id
+                   WHERE g.user_id = :user AND c.account_id IS NOT NULL
+                   GROUP BY c.account_id
+               ) movements
+               GROUP BY movements.account_id
+             ) t ON t.account_id = a.id
+             WHERE a.user_id = :user AND a.archived_at IS NULL'.$accountCondition,
+            $parameters,
+        );
     }
 
     private function userId(): string

@@ -17,6 +17,8 @@ parameters:
     bridge_client_id_default: ''
     bridge_client_secret_default: ''
     open_exchange_rates_app_id_default: ''
+    anthropic_api_key_default: ''
+    anthropic_model_default: claude-haiku-5-5
 
 services:
     # default configuration for services in *this* file
@@ -39,3 +41,7 @@ services:
     App\Service\OpenExchangeRatesService:
         arguments:
             $appId: '%env(default:open_exchange_rates_app_id_default:OPEN_EXCHANGE_RATES_APP_ID)%'
+    App\Service\AnthropicAssistantService:
+        arguments:
+            $apiKey: '%env(default:anthropic_api_key_default:ANTHROPIC_API_KEY)%'
+            $model: '%env(default:anthropic_model_default:ANTHROPIC_MODEL)%'

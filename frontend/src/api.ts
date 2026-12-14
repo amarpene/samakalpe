@@ -164,6 +164,47 @@ export interface Overview {
   recentTransactions: Transaction[]
 }
 
+export interface FinancialIntelligence {
+  month: string
+  currency: string
+  indicators: {
+    savingsRate: number | null
+    expenseRatio: number | null
+    monthlyNetAverageMinor: number
+    expenseVolatility: number
+    fixedCostRatio: number
+  }
+  habits: {
+    topCategory: string | null
+    topCategoryShare: number
+    recurringExpenseCount: number
+    recurringExpenseMinor: number
+  }
+  anomalies: {
+    transactionId: string
+    title: string
+    category: string
+    amountMinor: number
+    severity: 'high' | 'medium'
+    message: string
+  }[]
+  recommendations: {
+    priority: 'high' | 'medium' | 'low'
+    title: string
+    message: string
+  }[]
+  forecast: {
+    currentBalanceMinor: number
+    monthlyNetAverageMinor: number
+    confidence: 'high' | 'medium' | 'low'
+    months: { period: string; projectedBalanceMinor: number }[]
+  }
+}
+
+export interface AssistantChatResponse {
+  answer: string
+}
+
 export interface Budget {
   id: string
   name: string

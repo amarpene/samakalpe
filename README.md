@@ -65,6 +65,8 @@ L’application locale est disponible sur `http://localhost:5173`. Le proxy Vite
 - Comptes financiers en euros et calcul des soldes en centimes, avec suppression définitive des données liées.
 - Recettes et dépenses avec catégorie, recherche, filtres et suppression logique.
 - Synthèse mensuelle, flux des six derniers mois, répartition des dépenses et historique récent.
+- Analyse financière intelligente locale : indicateurs avancés, habitudes de dépenses, anomalies, recommandations et prévision de solde à trois mois.
+- Assistant conversationnel Claude (Anthropic) utilisant les données financières de l’utilisateur, avec filtrage optionnel par compte.
 - Budgets périodiques rattachés à un compte et progression par rapport aux dépenses de ce compte.
 - Objectifs d’épargne, versements et retraits transférés entre objectifs et comptes, sans les compter comme des dépenses.
 - Catégories personnalisables et thèmes avec synthèse des recettes/dépenses associées.
@@ -109,6 +111,8 @@ Préfixe : `/api/v1`
 | `POST` | `/transfers` | Virement entre deux comptes du même utilisateur |
 | `GET` | `/analytics/overview` | Indicateurs du mois |
 | `GET` | `/analytics/cash-flow` | Historique mensuel |
+| `GET` | `/analytics/intelligence` | Indicateurs, habitudes, anomalies, recommandations et prévision de solde |
+| `POST` | `/assistant/chat` | Répondre à une question avec l’assistant Claude et le contexte financier de l’utilisateur |
 | `GET`, `POST`, `PATCH`, `DELETE` | `/budgets` et `/budgets/{id}` | CRUD des budgets actifs, associés à un compte et éventuellement à une catégorie |
 | `GET`, `POST`, `PATCH`, `DELETE` | `/savings-goals` et `/savings-goals/{id}` | CRUD des objectifs d’épargne |
 | `GET` | `/savings-goals/{id}/history` | Historique des mouvements d’objectif |
@@ -128,11 +132,24 @@ L’envoi utilise PHPMailer via le relais SMTP Brevo (`smtp-relay.brevo.com`, po
 
 Les e-mails servent aux liens de réinitialisation de mot de passe et aux notifications de connexion, opérations, budgets et objectifs d’épargne, ainsi qu’au message de bienvenue après inscription. Les notifications d’inscription et d’opération sont aussi visibles dans la cloche de l’application. Les liens de réinitialisation expirent après une heure.
 
+### Assistant Anthropic (Claude)
+
+La clé Anthropic reste exclusivement côté serveur. Pour le démarrage local, renseignez dans `backend/.env.local` :
+
+```dotenv
+ANTHROPIC_API_KEY=votre-cle-anthropic
+ANTHROPIC_MODEL=claude-haiku-5-5
+```
+
+Pour Docker Compose, ajoutez `ANTHROPIC_API_KEY` et éventuellement `ANTHROPIC_MODEL` dans le fichier `.env` à la racine. Pour Vercel, ajoutez les mêmes variables dans les variables d’environnement du projet. Ne placez jamais la clé dans le frontend ni dans un fichier versionné.
+
+La route `POST /api/v1/assistant/chat` accepte `message`, un historique limité de messages `user`/`assistant` et un `accountId` optionnel. Le serveur construit un contexte agrégé à partir des comptes, soldes, opérations récentes, budgets et objectifs de l’utilisateur, puis l’envoie à l’API Anthropic Messages. Les réponses sont générées à partir de ces données et ne constituent pas des conseils financiers personnalisés.
+
 ## Déploiement sur Vercel
 
 Le fichier `vercel.json` déploie le frontend Vite et le backend Symfony comme deux services du même projet. Le backend utilise le `Dockerfile` du dossier `backend` et écoute sur le port `PORT` fourni par Vercel. Les sessions PHP sont stockées dans PostgreSQL afin de rester valides lorsque Vercel route les requêtes vers différentes instances du conteneur.
 
-Configurez dans les variables d’environnement Vercel, au minimum, `APP_ENV=prod`, `APP_DEBUG=0`, un `APP_SECRET` unique, `OPEN_EXCHANGE_RATES_APP_ID` et une `DATABASE_URL` pointant vers une base PostgreSQL accessible depuis Vercel. Configurez également `APP_FRONTEND_URL` avec le domaine du frontend. Vercel ne fournit pas de base PostgreSQL intégrée : utilisez une base hébergée et appliquez les migrations (`php bin/console doctrine:migrations:migrate --no-interaction`) après sa configuration. Ajoutez les variables SMTP et Bridge si ces fonctionnalités sont utilisées.
+Configurez dans les variables d’environnement Vercel, au minimum, `APP_ENV=prod`, `APP_DEBUG=0`, un `APP_SECRET` unique, `OPEN_EXCHANGE_RATES_APP_ID`, `ANTHROPIC_API_KEY` et une `DATABASE_URL` pointant vers une base PostgreSQL accessible depuis Vercel. Configurez également `APP_FRONTEND_URL` avec le domaine du frontend. Vercel ne fournit pas de base PostgreSQL intégrée : utilisez une base hébergée et appliquez les migrations (`php bin/console doctrine:migrations:migrate --no-interaction`) après sa configuration. Ajoutez les variables SMTP et Bridge si ces fonctionnalités sont utilisées.
 
 ## Vérifications
 
